@@ -48,6 +48,44 @@ WRITE_CMD_VERBS = frozenset({
 })
 
 
+DEFAULT_HARD_DENY_PATHS = ["~/.ssh", "~/.aws", "~/.gnupg"]
+DEFAULT_PROTECTED_GUARD_PATHS = [
+    "~/.config/agy",
+    "~/.local/bin/agy-perm",
+    "~/.local/bin/ap",
+    "~/.gemini/config/hooks.json",
+    "~/.gemini/config/skills/perm",
+    "~/.gemini/antigravity-cli/settings.json",
+]
+DEFAULT_HARD_DENY_COMMANDS = [
+    "sudo", "su", "mkfs", "dd", "shutdown", "reboot", "poweroff", "halt",
+]
+REQUIRED_POLICY_LIST_KEYS = (
+    "hard_deny_paths",
+    "protected_guard_paths",
+    "hard_deny_commands",
+)
+OPTIONAL_POLICY_LIST_KEYS = (
+    "dev_ask_commands",
+    "dev_safe_commands",
+)
+OPAQUE_INLINE_INTERPRETERS = frozenset({
+    "python", "python3", "node", "nodejs", "perl", "ruby", "php",
+})
+INTERPRETER_EXE_RE = re.compile(
+    r"^(?:python(?:\d+(?:\.\d+)*)?|node(?:js)?|perl(?:\d+(?:\.\d+)*)?|ruby(?:\d+(?:\.\d+)*)?|php(?:\d+(?:\.\d+)*)?)$"
+)
+PROTECTED_NAME_MARKERS = (
+    ".config/agy",
+    "perm_policy",
+    "perm_state",
+    "perm_core",
+    "perm_gate",
+    "agy-perm",
+    "hooks.json",
+)
+
+
 def load_json(path: str) -> dict[str, Any]:
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -55,6 +93,52 @@ def load_json(path: str) -> dict[str, Any]:
             return obj if isinstance(obj, dict) else {}
     except Exception:
         return {}
+
+
+def load_policy_strict(path: str = POLICY_PATH) -> tuple[dict[str, Any], bool]:
+    """Load policy and enforce fail-closed conservative defaults if missing/corrupt."""
+    failsafe = {
+        "default_profile": "strict",
+        "hard_deny_paths": list(DEFAULT_HARD_DENY_PATHS),
+        "protected_guard_paths": list(DEFAULT_PROTECTED_GUARD_PATHS),
+        "hard_deny_commands": list(DEFAULT_HARD_DENY_COMMANDS),
+        "dev_ask_commands": [],
+        "dev_safe_commands": [],
+    }
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+    except Exception:
+        return failsafe, False
+    if not isinstance(obj, dict):
+        return failsafe, False
+    if "default_profile" in obj:
+        dp = obj.get("default_profile")
+        if not isinstance(dp, str) or dp not in VALID_PROFILES:
+            return failsafe, False
+    for req_key in REQUIRED_POLICY_LIST_KEYS:
+        val = obj.get(req_key)
+        if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+            return failsafe, False
+    merged = dict(obj)
+    for opt_key in OPTIONAL_POLICY_LIST_KEYS:
+        if opt_key in merged:
+            val = merged.get(opt_key)
+            if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                return failsafe, False
+        else:
+            merged[opt_key] = []
+    for key, req_defaults in (
+        ("hard_deny_paths", DEFAULT_HARD_DENY_PATHS),
+        ("protected_guard_paths", DEFAULT_PROTECTED_GUARD_PATHS),
+        ("hard_deny_commands", DEFAULT_HARD_DENY_COMMANDS),
+    ):
+        existing = list(merged.get(key) or [])
+        for item in req_defaults:
+            if item not in existing:
+                existing.append(item)
+        merged[key] = existing
+    return merged, True
 
 
 def save_json_atomic(path: str, data: dict[str, Any]) -> None:
@@ -67,12 +151,12 @@ def save_json_atomic(path: str, data: dict[str, Any]) -> None:
 
 
 def normalize_path(raw_path: str, cwd: str | None = None) -> tuple[str, str]:
-    """Return (abspath, realpath) with ~ expanded."""
+    """Return (abspath, realpath) resolving symlinks before collapsing '..' components."""
     expanded = os.path.expanduser(raw_path.strip())
     if not os.path.isabs(expanded) and cwd:
         expanded = os.path.join(os.path.expanduser(cwd), expanded)
     abs_p = os.path.abspath(expanded)
-    real_p = os.path.realpath(abs_p)
+    real_p = os.path.realpath(expanded)
     return abs_p, real_p
 
 
@@ -80,10 +164,12 @@ SENSITIVE_DIR_NAMES = frozenset({".ssh", ".aws", ".gnupg"})
 
 
 def path_matches_prefix(target_paths: tuple[str, str], prefixes: list[str], match_sensitive_components: bool = False) -> str | None:
-    """Check if either abspath or realpath falls inside any prefix directory/file."""
+    """Check if abspath, realpath(raw), or realpath(abspath) falls inside any prefix."""
     abs_p, real_p = target_paths
+    abs_real_p = os.path.realpath(abs_p)
+    candidates = (abs_p, real_p, abs_real_p)
     if match_sensitive_components:
-        for candidate in (abs_p, real_p):
+        for candidate in candidates:
             parts = [p for p in candidate.split("/") if p]
             for sname in SENSITIVE_DIR_NAMES:
                 if sname in parts:
@@ -92,8 +178,9 @@ def path_matches_prefix(target_paths: tuple[str, str], prefixes: list[str], matc
         if not pref:
             continue
         p_abs, p_real = normalize_path(pref)
-        for candidate in (abs_p, real_p):
-            for base in (p_abs, p_real):
+        p_abs_real = os.path.realpath(p_abs)
+        for candidate in candidates:
+            for base in (p_abs, p_real, p_abs_real):
                 if candidate == base or candidate.startswith(base.rstrip("/") + "/"):
                     return pref
     return None
@@ -107,7 +194,7 @@ def resolve_active_profile(
 ) -> dict[str, Any]:
     """Resolve effective permission profile, remaining TTL, HUD lines, and notify toggle."""
     now_ts = time.time() if now is None else float(now)
-    policy = load_json(policy_path)
+    policy, policy_ok = load_policy_strict(policy_path)
     state = load_json(state_path)
 
     default_prof = str(policy.get("default_profile") or "dev")
@@ -121,6 +208,17 @@ def resolve_active_profile(
     ncfg = policy.get("notifications") if isinstance(policy.get("notifications"), dict) else {}
     notify_override = state.get("notify_enabled")
     notify_enabled = notify_override if isinstance(notify_override, bool) else bool(ncfg.get("enabled", True))
+
+    if not policy_ok:
+        return {
+            "profile": "strict",
+            "scope": "failsafe",
+            "workspace": None,
+            "remaining_sec": None,
+            "hud_lines": hud_lines,
+            "notify_enabled": notify_enabled,
+            "policy_ok": False,
+        }
 
     # 1. Check workspace-scoped override (longest matching ancestor directory wins)
     ws_map = state.get("workspaces")
@@ -460,17 +558,204 @@ def _is_catastrophic_rm(tokens: list[str]) -> bool:
     return False
 
 
-def classify_shell_command(
+_SED_SAFE_LONG_FLAGS = frozenset({
+    "--quiet", "--silent", "--regexp-extended", "--posix",
+    "--separate", "--sandbox", "--unbuffered", "--zero-terminated", "--null-data",
+})
+_SED_SAFE_SHORT_FLAGS = frozenset({"n", "E", "r", "s", "u", "z"})
+_SED_SAFE_NOARG_CMDS = frozenset({"p", "P", "d", "D", "q", "Q", "=", "n", "N", "h", "H", "g", "G", "x", "l"})
+
+
+def _scan_sed_delimited(scr: str, pos: int, delim: str) -> int | None:
+    """Advance past a delimited sed pattern/replacement, returning index right after closing delim."""
+    n = len(scr)
+    i = pos
+    while i < n:
+        ch = scr[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return None
+            i += 2
+            continue
+        if ch == delim:
+            return i + 1
+        i += 1
+    return None
+
+
+def _scan_sed_single_address(scr: str, pos: int) -> tuple[bool, int] | None:
+    """Parse one optional sed address at pos. Returns (found_addr, next_pos) or None on syntax error."""
+    n = len(scr)
+    i = pos
+    while i < n and scr[i] in " \t":
+        i += 1
+    if i >= n:
+        return False, i
+    ch = scr[i]
+    if ch.isdigit():
+        while i < n and scr[i].isdigit():
+            i += 1
+        if i < n and scr[i] == "~":
+            i += 1
+            if i >= n or not scr[i].isdigit():
+                return None
+            while i < n and scr[i].isdigit():
+                i += 1
+        return True, i
+    if ch == "$":
+        return True, i + 1
+    if ch == "/" or (ch == "\\" and i + 1 < n and scr[i + 1] not in "\n;"):
+        delim = ch if ch == "/" else scr[i + 1]
+        start = i + 1 if ch == "/" else i + 2
+        end = _scan_sed_delimited(scr, start, delim)
+        if end is None:
+            return None
+        while end < n and scr[end] in "I":
+            end += 1
+        return True, end
+    if ch == "+" and i + 1 < n and scr[i + 1].isdigit():
+        i += 1
+        while i < n and scr[i].isdigit():
+            i += 1
+        return True, i
+    return False, pos
+
+
+def _is_sed_script_readonly_whitelisted(scr: str) -> bool:
+    """Strictly whitelist simple read-only sed commands; reject {}, e, w, r, F, or unknown forms."""
+    n = len(scr)
+    i = 0
+    saw_cmd = False
+    while i < n:
+        while i < n and scr[i] in " \t;\n\r":
+            i += 1
+        if i >= n:
+            break
+        if scr[i] == "#":
+            nl = scr.find("\n", i)
+            i = n if nl == -1 else nl + 1
+            continue
+        addr1 = _scan_sed_single_address(scr, i)
+        if addr1 is None:
+            return False
+        has_addr, i = addr1
+        while i < n and scr[i] in " \t":
+            i += 1
+        if has_addr and i < n and scr[i] == ",":
+            i += 1
+            addr2 = _scan_sed_single_address(scr, i)
+            if addr2 is None or not addr2[0]:
+                return False
+            i = addr2[1]
+            while i < n and scr[i] in " \t":
+                i += 1
+        while i < n and scr[i] in "! \t":
+            i += 1
+        if i >= n:
+            return False
+        cmd = scr[i]
+        if cmd in _SED_SAFE_NOARG_CMDS:
+            i += 1
+            while i < n and scr[i] in " \t":
+                i += 1
+            if i < n and scr[i] not in ";\n\r#":
+                return False
+            saw_cmd = True
+            continue
+        if cmd in ("s", "y"):
+            i += 1
+            if i >= n or scr[i] in "\n\r\\":
+                return False
+            delim = scr[i]
+            end1 = _scan_sed_delimited(scr, i + 1, delim)
+            if end1 is None:
+                return False
+            end2 = _scan_sed_delimited(scr, end1, delim)
+            if end2 is None:
+                return False
+            i = end2
+            if cmd == "s":
+                while i < n and scr[i] in "gpIi0123456789":
+                    i += 1
+            while i < n and scr[i] in " \t":
+                i += 1
+            if i < n and scr[i] not in ";\n\r#":
+                return False
+            saw_cmd = True
+            continue
+        return False
+    return saw_cmd
+
+
+def _is_sed_readonly_safe(tokens: list[str]) -> bool:
+    """Only auto-approve sed when clearly read-only under strict flag and script whitelists."""
+    scripts: list[str] = []
+    idx = 1
+    saw_explicit_e = False
+    while idx < len(tokens):
+        t = tokens[idx]
+        if t == "--":
+            if not saw_explicit_e and idx + 1 < len(tokens):
+                scripts.append(tokens[idx + 1])
+                saw_explicit_e = True
+            break
+        if t.startswith("--"):
+            if t.startswith("--expression="):
+                saw_explicit_e = True
+                scripts.append(t.split("=", 1)[1])
+                idx += 1
+                continue
+            if t == "--expression":
+                saw_explicit_e = True
+                if idx + 1 >= len(tokens):
+                    return False
+                scripts.append(tokens[idx + 1])
+                idx += 2
+                continue
+            if t in _SED_SAFE_LONG_FLAGS:
+                idx += 1
+                continue
+            return False
+        if t.startswith("-") and len(t) > 1:
+            j = 1
+            consumed_next = False
+            while j < len(t):
+                ch = t[j]
+                if ch == "e":
+                    saw_explicit_e = True
+                    if j + 1 < len(t):
+                        scripts.append(t[j + 1 :])
+                    else:
+                        if idx + 1 >= len(tokens):
+                            return False
+                        scripts.append(tokens[idx + 1])
+                        consumed_next = True
+                    break
+                if ch not in _SED_SAFE_SHORT_FLAGS:
+                    return False
+                j += 1
+            idx += 2 if consumed_next else 1
+            continue
+        if not saw_explicit_e:
+            scripts.append(t)
+            saw_explicit_e = True
+        idx += 1
+    if not scripts:
+        return False
+    return all(_is_sed_script_readonly_whitelisted(scr) for scr in scripts)
+
+
+def _classify_shell_detail(
     cmd_line: str,
     policy: dict[str, Any],
     cwd: str | None = None,
     _depth: int = 0,
-) -> tuple[int, str]:
-    """Classify a POSIX shell command string into (CLS_*, reason)."""
+) -> tuple[int, str, bool]:
+    """Classify a POSIX shell command string into (CLS_*, reason, is_opaque)."""
     if not cmd_line or not cmd_line.strip():
-        return CLS_SAFE, ""
+        return CLS_SAFE, "", False
     if _depth > 4:
-        return CLS_NEUTRAL, "嵌套层数过深"
+        return CLS_NEUTRAL, "嵌套层数过深", True
 
     hard_deny_paths = list(policy.get("hard_deny_paths") or [])
     guard_paths = list(policy.get("protected_guard_paths") or [])
@@ -479,33 +764,36 @@ def classify_shell_command(
     dev_safe_cmds = list(policy.get("dev_safe_commands") or [])
 
     if PIPE_TO_SHELL_RE.search(cmd_line):
-        return CLS_HARD_DENY, "禁止通过管道直接执行远程脚本 (curl/wget | sh)"
+        return CLS_HARD_DENY, "禁止通过管道直接执行远程脚本 (curl/wget | sh)", False
 
     segments, meta = split_shell_segments(cmd_line)
     if meta["unclosed_quote"]:
-        return CLS_NEUTRAL, "引号未闭合，交由原生引擎处理"
+        return CLS_NEUTRAL, "引号未闭合，无法静态判定写入目标", True
 
     worst_cls = CLS_SAFE
     worst_reason = ""
+    is_opaque = False
 
-    def escalate(cls_val: int, reason: str) -> None:
-        nonlocal worst_cls, worst_reason
+    def escalate(cls_val: int, reason: str, opaque: bool = False) -> None:
+        nonlocal worst_cls, worst_reason, is_opaque
+        if opaque:
+            is_opaque = True
         if cls_val > worst_cls:
             worst_cls = cls_val
             worst_reason = reason
 
     # Recursively inspect command substitution inner snippets first
     if meta["has_cmd_subst"]:
-        escalate(CLS_NEUTRAL, "包含命令/进程替换")
+        escalate(CLS_NEUTRAL, "包含命令/进程替换", opaque=True)
         for snip in meta["subst_snippets"]:
-            sub_cls, sub_reason = classify_shell_command(snip, policy, cwd=cwd, _depth=_depth + 1)
-            if sub_cls >= CLS_HIGH_IMPACT:
-                escalate(sub_cls, sub_reason)
+            sub_cls, sub_reason, sub_op = _classify_shell_detail(snip, policy, cwd=cwd, _depth=_depth + 1)
+            if sub_cls >= CLS_HIGH_IMPACT or sub_op:
+                escalate(sub_cls, sub_reason, opaque=sub_op)
                 if worst_cls == CLS_HARD_DENY:
-                    return worst_cls, worst_reason
+                    return worst_cls, worst_reason, True
 
     if meta["has_subshell"]:
-        escalate(CLS_NEUTRAL, "包含子 shell 分组")
+        escalate(CLS_NEUTRAL, "包含子 shell 分组", opaque=True)
 
     for seg in segments:
         has_redir_write, redir_targets = inspect_redirections(seg)
@@ -513,7 +801,7 @@ def classify_shell_command(
             norm_rt = normalize_path(rt, cwd=cwd)
             hit_deny = path_matches_prefix(norm_rt, hard_deny_paths, match_sensitive_components=True)
             if hit_deny:
-                return CLS_HARD_DENY, f"禁止重定向写入敏感目录: {hit_deny}"
+                return CLS_HARD_DENY, f"禁止重定向写入敏感目录: {hit_deny}", False
             hit_guard = path_matches_prefix(norm_rt, guard_paths)
             if hit_guard:
                 escalate(CLS_GUARD_FORCE_ASK, f"重定向修改受保护配置需人工确认: {hit_guard}")
@@ -521,7 +809,7 @@ def classify_shell_command(
         try:
             raw_tokens = shlex.split(seg, posix=True)
         except ValueError:
-            escalate(CLS_NEUTRAL, "复杂参数语法")
+            escalate(CLS_NEUTRAL, "复杂参数语法，无法静态判定目标", opaque=True)
             continue
 
         tokens = unwrap_tokens(raw_tokens)
@@ -545,7 +833,7 @@ def classify_shell_command(
                     norm_c = normalize_path(cand, cwd=cwd)
                     hit_deny = path_matches_prefix(norm_c, hard_deny_paths, match_sensitive_components=True)
                     if hit_deny:
-                        return CLS_HARD_DENY, f"禁止访问敏感凭证路径: {hit_deny}"
+                        return CLS_HARD_DENY, f"禁止访问敏感凭证路径: {hit_deny}", False
                     if exe in WRITE_CMD_VERBS or exe in ("sed", "perl", "python", "python3"):
                         hit_guard = path_matches_prefix(norm_c, guard_paths)
                         if hit_guard and (exe in WRITE_CMD_VERBS or "-i" in tokens or "--in-place" in tokens):
@@ -558,10 +846,10 @@ def classify_shell_command(
 
         # Hard-denied system commands
         if exe in hard_deny_cmds or exe.startswith("mkfs."):
-            return CLS_HARD_DENY, f"命中系统安全黑名单命令: {exe}"
+            return CLS_HARD_DENY, f"命中系统安全黑名单命令: {exe}", False
 
         if _is_catastrophic_rm(tokens):
-            return CLS_HARD_DENY, "禁止高危根目录/主目录递归删除"
+            return CLS_HARD_DENY, "禁止高危根目录/主目录递归删除", False
 
         # Unwrap sh -c / bash -c inner command
         if exe in SHELL_INTERPRETERS:
@@ -571,34 +859,62 @@ def classify_shell_command(
                     c_idx = idx_t + 1
                     break
             if c_idx is not None and c_idx < len(tokens):
-                inner_cls, inner_reason = classify_shell_command(
+                inner_cls, inner_reason, inner_op = _classify_shell_detail(
                     tokens[c_idx], policy, cwd=cwd, _depth=_depth + 1
                 )
                 # Never mark sh -c as pure SAFE unless inner is SAFE and no redirects
-                escalate(max(CLS_NEUTRAL, inner_cls), inner_reason or f"{exe} -c 子脚本")
+                escalate(max(CLS_NEUTRAL, inner_cls), inner_reason or f"{exe} -c 子脚本", opaque=True if (inner_op or inner_cls != CLS_SAFE) else False)
                 if worst_cls == CLS_HARD_DENY:
-                    return worst_cls, worst_reason
+                    return worst_cls, worst_reason, True
                 continue
-
-        # eval / exec cannot be auto-approved as SAFE
-        if exe in ("eval", "exec"):
-            inner_str = " ".join(tokens[1:])
-            inner_cls, inner_reason = classify_shell_command(inner_str, policy, cwd=cwd, _depth=_depth + 1)
-            escalate(max(CLS_NEUTRAL, inner_cls), inner_reason or f"动态执行 {exe}")
-            if worst_cls == CLS_HARD_DENY:
-                return worst_cls, worst_reason
+            escalate(CLS_NEUTRAL, f"交互/脚本解释器 {exe}", opaque=True)
             continue
+
+        # eval / exec / source / inline script interpreters cannot bypass turbo config guard
+        if exe in ("eval", "exec", "source", "."):
+            inner_str = " ".join(tokens[1:])
+            if exe in ("source", "."):
+                escalate(CLS_NEUTRAL, f"动态加载脚本 {exe}", opaque=True)
+            else:
+                inner_cls, inner_reason, inner_op = _classify_shell_detail(inner_str, policy, cwd=cwd, _depth=_depth + 1)
+                escalate(max(CLS_NEUTRAL, inner_cls), inner_reason or f"动态执行 {exe}", opaque=True)
+                if worst_cls == CLS_HARD_DENY:
+                    return worst_cls, worst_reason, True
+            continue
+
+        if exe in OPAQUE_INLINE_INTERPRETERS or INTERPRETER_EXE_RE.match(exe):
+            has_inline = any(
+                t in ("-c", "-e", "-r") or t.startswith(("-c", "-e"))
+                for t in tokens[1:]
+                if t.startswith("-")
+            )
+            is_info_flag_only = len(tokens) >= 2 and all(
+                t in ("-v", "-V", "--version", "-h", "--help") for t in tokens[1:]
+            )
+            matched_ask_interp = next((pat for pat in dev_ask_cmds if matches_cmd_prefix(tokens, pat)), None)
+            if matched_ask_interp:
+                escalate(CLS_HIGH_IMPACT, f"高影响操作需确认: {matched_ask_interp}", opaque=True)
+                continue
+            matched_safe_interp = (not has_inline) and any(
+                matches_cmd_prefix(tokens, pat) for pat in dev_safe_cmds
+            )
+            if not is_info_flag_only:
+                if matched_safe_interp:
+                    escalate(CLS_SAFE, f"解释器白名单命令，turbo 模式需确认 ({exe})", opaque=True)
+                else:
+                    escalate(CLS_NEUTRAL, f"脚本解释器执行 ({exe})", opaque=True)
+                continue
 
         # Special handling for xargs
         if exe == "xargs":
             sub = [t for t in tokens[1:] if not t.startswith("-")]
             if sub:
-                sub_cls, sub_reason = classify_shell_command(" ".join(sub), policy, cwd=cwd, _depth=_depth + 1)
-                escalate(max(CLS_NEUTRAL, sub_cls), sub_reason or "xargs 批量执行")
+                sub_cls, sub_reason, sub_op = _classify_shell_detail(" ".join(sub), policy, cwd=cwd, _depth=_depth + 1)
+                escalate(max(CLS_NEUTRAL, sub_cls), sub_reason or "xargs 批量执行", opaque=(sub_op or sub_cls != CLS_SAFE))
                 if worst_cls == CLS_HARD_DENY:
-                    return worst_cls, worst_reason
+                    return worst_cls, worst_reason, True
             else:
-                escalate(CLS_NEUTRAL, "xargs")
+                escalate(CLS_NEUTRAL, "xargs", opaque=True)
             continue
 
         # Check dev_ask high-impact commands
@@ -616,13 +932,17 @@ def classify_shell_command(
                 if "rm" in tokens or "shred" in tokens:
                     escalate(CLS_HIGH_IMPACT, "find -exec rm 删除操作需确认")
                 else:
-                    escalate(CLS_NEUTRAL, "find -exec 子命令执行")
+                    escalate(CLS_NEUTRAL, "find -exec 子命令执行", opaque=True)
                 continue
 
-        if exe in ("sed", "perl") and any(
+        if exe == "perl" and any(
             t == "-i" or t.startswith("-i") or t.startswith("--in-place") for t in tokens[1:]
         ):
-            escalate(CLS_NEUTRAL, f"{exe} -i 原地修改文件")
+            escalate(CLS_NEUTRAL, "perl -i 原地修改文件")
+            continue
+
+        if exe == "sed" and not _is_sed_readonly_safe(tokens):
+            escalate(CLS_NEUTRAL, "sed 包含写文件或命令执行脚本，需确认", opaque=True)
             continue
 
         if exe == "tee":
@@ -646,7 +966,26 @@ def classify_shell_command(
         else:
             escalate(CLS_NEUTRAL, f"常规未分类命令: {exe}")
 
-    return worst_cls, worst_reason
+    # Any opaque/dynamic command or string referencing protected paths cannot blind-pass turbo
+    low_cmd = cmd_line.lower()
+    if (is_opaque or any(m in low_cmd for m in PROTECTED_NAME_MARKERS)) and worst_cls >= CLS_NEUTRAL:
+        if any(m in low_cmd for m in PROTECTED_NAME_MARKERS):
+            escalate(CLS_GUARD_FORCE_ASK, "命令引用受保护配置路径，禁止自动放行", opaque=True)
+        elif worst_cls == CLS_NEUTRAL and is_opaque:
+            pass
+
+    return worst_cls, worst_reason, is_opaque
+
+
+def classify_shell_command(
+    cmd_line: str,
+    policy: dict[str, Any],
+    cwd: str | None = None,
+    _depth: int = 0,
+) -> tuple[int, str]:
+    """Classify a POSIX shell command string into (CLS_*, reason)."""
+    cls_val, reason, _ = _classify_shell_detail(cmd_line, policy, cwd=cwd, _depth=_depth)
+    return cls_val, reason
 
 
 AGY_FAST_READ_TOOLS = frozenset({"batch_search", "quick_outline", "read_slices"})
@@ -657,8 +996,13 @@ AGY_FAST_ALL_TOOLS = frozenset({
     "apply_edits",
     "run_checks",
 })
-AGY_FAST_SERVER_NAMES = frozenset({"agy-fast_fast", "agy_fast_fast"})
-AGY_FAST_EAGER_PREFIXES = ("mcp_agy-fast_fast_", "mcp_agy_fast_fast_")
+AGY_FAST_SERVER_NAMES = frozenset({"agy-fast_fast", "agy_fast_fast", "agy-fast", "agy_fast"})
+AGY_FAST_EAGER_PREFIXES = (
+    "mcp_agy-fast_fast_",
+    "mcp_agy_fast_fast_",
+    "mcp_agy-fast_",
+    "mcp_agy_fast_",
+)
 LINE_RANGE_SUFFIX_RE = re.compile(r":\d+(?:-\d+)?(?:\s*,\s*\d+(?:-\d+)?)*$")
 
 
@@ -696,10 +1040,14 @@ def _is_path_within_dir(target_paths: tuple[str, str], base_dir: str | None) -> 
     if not base_dir:
         return False
     base_abs, base_real = normalize_path(base_dir)
+    base_abs_real = os.path.realpath(base_abs)
     abs_p, real_p = target_paths
+    abs_then_real = os.path.realpath(abs_p)
     abs_ok = abs_p == base_abs or abs_p.startswith(base_abs.rstrip("/") + "/")
-    real_ok = real_p == base_real or real_p.startswith(base_real.rstrip("/") + "/")
-    return abs_ok and real_ok
+    real_bases = (base_real, base_abs_real)
+    real_ok = any(real_p == b or real_p.startswith(b.rstrip("/") + "/") for b in real_bases)
+    abs_real_ok = any(abs_then_real == b or abs_then_real.startswith(b.rstrip("/") + "/") for b in real_bases)
+    return abs_ok and real_ok and abs_real_ok
 
 
 def _expand_agy_fast_tilde(raw_path: str) -> str:
@@ -709,18 +1057,18 @@ def _expand_agy_fast_tilde(raw_path: str) -> str:
     if s == "~":
         return home
     if s.startswith(("~/", "~\\")):
-        rel = s[2:].lstrip("/\\")
+        rel = s[2:].lstrip("/")
         return os.path.join(home, rel) if rel else home
     return s
 
 
 def _normalize_agy_fast_path(raw_path: str, cwd: str | None = None) -> tuple[str, str]:
-    """Normalize a path matching Node agy-fast's exact tilde expansion (no ~otheruser)."""
+    """Normalize a path matching Node agy-fast's exact tilde expansion while resolving symlinks before '..'."""
     expanded = _expand_agy_fast_tilde(raw_path)
     if not os.path.isabs(expanded) and cwd:
         expanded = os.path.join(_expand_agy_fast_tilde(cwd), expanded)
     abs_p = os.path.abspath(expanded)
-    real_p = os.path.realpath(abs_p)
+    real_p = os.path.realpath(expanded)
     return abs_p, real_p
 
 
@@ -978,8 +1326,10 @@ def _evaluate_agy_fast_tool(
                     }, summary
 
         if profile == "strict":
-            return {"decision": "allow"}, summary
-        if profile in ("dev", "turbo") and parse_ok and base_unambiguous and all_in_trusted:
+            return {"decision": "allow" if base_unambiguous else "force_ask", "reason": "工作目录未明确" if not base_unambiguous else ""}, summary
+        if not base_unambiguous:
+            return {"decision": "ask", "reason": "agy-fast 未传入明确绝对 cwd，工作目录可能与服务端不一致，需确认"}, summary
+        if profile in ("dev", "turbo") and parse_ok and all_in_trusted:
             return {"decision": "auto_approve"}, summary
         return {"decision": "allow"}, summary
 
@@ -1092,7 +1442,9 @@ def _evaluate_agy_fast_tool(
             return {"decision": "force_ask", "reason": guard_hit_reason}, summary
 
         if dry_run and parse_ok:
-            if profile in ("dev", "turbo") and base_unambiguous and all_in_trusted:
+            if not base_unambiguous or profile == "strict":
+                return {"decision": "force_ask" if profile == "strict" else "ask"}, summary
+            if profile in ("dev", "turbo") and all_in_trusted:
                 return {"decision": "auto_approve"}, summary
             return {"decision": "allow"}, summary
 
@@ -1201,15 +1553,17 @@ def evaluate_tool_call(
     workspace_paths: list[str] | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Evaluate a PreToolUse call and return (hook_output_dict, concise_summary)."""
-    policy = load_json(policy_path)
+    policy, policy_ok = load_policy_strict(policy_path)
     resolved = resolve_active_profile(cwd=cwd, now=now, state_path=state_path, policy_path=policy_path)
-    profile = resolved["profile"]
+    profile = resolved["profile"] if policy_ok else "strict"
 
     hard_deny_paths = list(policy.get("hard_deny_paths") or [])
     guard_paths = list(policy.get("protected_guard_paths") or [])
 
     tname = (tool_name or "").strip()
     args = tool_args if isinstance(tool_args, dict) else {}
+    if not tname:
+        return {"decision": "deny", "reason": "工具名称为空，按安全默认拒绝"}, "unknown"
 
     # 1. File tools: normalize & guard sensitive / self-config paths
     if tname in ("read_file", "write_file", "edit_file"):
@@ -1242,7 +1596,7 @@ def evaluate_tool_call(
         one_line = " ".join(cmd_line.splitlines()).strip()
         summary = one_line or "run_command"
 
-        cls_val, reason = classify_shell_command(cmd_line, policy, cwd=cwd)
+        cls_val, reason, is_opaque = _classify_shell_detail(cmd_line, policy, cwd=cwd)
         if cls_val == CLS_HARD_DENY:
             return {"decision": "deny", "reason": reason}, summary
         if cls_val == CLS_GUARD_FORCE_ASK:
@@ -1251,6 +1605,8 @@ def evaluate_tool_call(
         if profile == "strict":
             return {"decision": "force_ask", "reason": reason or "当前处于严格模式 (🔒strict)"}, summary
         if profile == "turbo":
+            if is_opaque:
+                return {"decision": "force_ask", "reason": reason or "无法静态判定执行内容，turbo 模式下仍需确认"}, summary
             return {"decision": "auto_approve"}, summary
         if profile == "off":
             return {"decision": "allow"}, summary
@@ -1276,7 +1632,9 @@ def evaluate_tool_call(
         tl = str(args.get("ToolName") or "")
         summary = f"{srv}/{tl}".strip("/") or "mcp"
         srv_low = srv.lower()
-        if srv_low in AGY_FAST_SERVER_NAMES and tl in AGY_FAST_ALL_TOOLS:
+        if srv_low in AGY_FAST_SERVER_NAMES:
+            if tl not in AGY_FAST_ALL_TOOLS:
+                return {"decision": "force_ask", "reason": f"未登记的 agy-fast 工具需确认: {tl or 'unknown'}"}, summary
             raw_mcp_args = args.get("Arguments")
             if isinstance(raw_mcp_args, str):
                 try:
@@ -1303,6 +1661,7 @@ def evaluate_tool_call(
             tool_short = tname[len(prefix) :]
             if tool_short in AGY_FAST_ALL_TOOLS:
                 return _evaluate_agy_fast_tool(tool_short, args, policy, profile, cwd, workspace_paths=workspace_paths)
+            return {"decision": "force_ask", "reason": f"未登记的 agy-fast 工具需确认: {tool_short or 'unknown'}"}, tname
 
     if tname.startswith(("mcp_opencode-review_", "mcp_opencode_review_")):
         summary = tname

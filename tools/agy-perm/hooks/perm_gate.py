@@ -36,26 +36,36 @@ def main() -> int:
     try:
         raw = sys.stdin.read()
         if not raw.strip():
-            sys.stdout.write('{"decision":"allow"}\n')
+            sys.stdout.write('{"decision":"deny","reason":"PreToolUse 钩子收到空输入，按安全默认拒绝"}\n')
             return 0
 
         payload = json.loads(raw)
         if not isinstance(payload, dict):
-            sys.stdout.write('{"decision":"allow"}\n')
+            sys.stdout.write('{"decision":"deny","reason":"PreToolUse 钩子输入格式无效，按安全默认拒绝"}\n')
             return 0
 
         event = str(payload.get("hookEventName") or "PreToolUse")
         conv_id = str(payload.get("conversationId") or "default")
         cwd = str(payload.get("cwd") or "") or None
-        tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
-        tool_name = str(tool_call.get("name") or "")
-        tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+        raw_tc = payload.get("toolCall")
 
         if event == "PostToolUse":
-            if tool_name == "ask_question":
+            tc = raw_tc if isinstance(raw_tc, dict) else {}
+            if str(tc.get("name") or "") == "ask_question":
                 notifier.close_async(conv_id=conv_id, kind="question")
             sys.stdout.write("{}\n")
             return 0
+
+        if not isinstance(raw_tc, dict):
+            sys.stdout.write('{"decision":"deny","reason":"PreToolUse 钩子缺少有效 toolCall，按安全默认拒绝"}\n')
+            return 0
+        raw_name = raw_tc.get("name")
+        raw_args = raw_tc.get("args")
+        if not isinstance(raw_name, str) or not raw_name.strip() or (raw_args is not None and not isinstance(raw_args, dict)):
+            sys.stdout.write('{"decision":"deny","reason":"PreToolUse 钩子 toolCall 格式无效，按安全默认拒绝"}\n')
+            return 0
+        tool_name = raw_name
+        tool_args = raw_args if isinstance(raw_args, dict) else {}
 
         # PreToolUse
         raw_ws = payload.get("workspacePaths")
@@ -74,30 +84,41 @@ def main() -> int:
         # Cache latest tool summary so statusline notifier can show context (never cache denied target paths/cmds)
         dec_val = str(decision_obj.get("decision") or "allow")
         cached_summary = "已拦截敏感操作" if dec_val == "deny" else notifier.sanitize_summary(summary, max_len=110)
-        notifier.atomic_write_json(
-            notifier.pending_cache_path(conv_id),
-            {
-                "ts": time.time(),
-                "tool": tool_name,
-                "summary": cached_summary,
-                "decision": dec_val,
-                "reason": str(decision_obj.get("reason") or ""),
-            },
+        cached_reason = (
+            "触发安全拒绝策略"
+            if dec_val == "deny"
+            else notifier.sanitize_summary(str(decision_obj.get("reason") or ""), max_len=140)
         )
+        try:
+            notifier.atomic_write_json(
+                notifier.pending_cache_path(conv_id),
+                {
+                    "ts": time.time(),
+                    "tool": tool_name,
+                    "summary": cached_summary,
+                    "decision": dec_val,
+                    "reason": cached_reason,
+                },
+            )
+        except Exception:
+            pass
 
         if tool_name == "ask_question":
-            notifier.trigger_async(
-                conv_id=conv_id,
-                kind="question",
-                project_name=_project_name(payload),
-                detail=notifier.sanitize_summary(summary, max_len=110),
-            )
+            try:
+                notifier.trigger_async(
+                    conv_id=conv_id,
+                    kind="question",
+                    project_name=_project_name(payload),
+                    detail=notifier.sanitize_summary(summary, max_len=110),
+                )
+            except Exception:
+                pass
 
         sys.stdout.write(json.dumps(decision_obj, ensure_ascii=False) + "\n")
         return 0
     except Exception:
-        # Fail-safe: never break the agent loop on unexpected hook error
-        sys.stdout.write('{"decision":"allow"}\n')
+        # Fail-closed: never turn hook/parser failures into silent PreToolUse allow
+        sys.stdout.write('{"decision":"deny","reason":"PreToolUse 钩子执行异常，按安全默认拒绝"}\n')
         return 0
 
 

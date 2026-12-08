@@ -689,5 +689,308 @@ class TestSilentNotifierAndHUD(unittest.TestCase):
             self.assertAlmostEqual(gem_w["remainingFraction"], 0.68, places=4)
 
 
+class TestPermCoreHardeningAndAgyFast(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.state_path = os.path.join(self.tmpdir.name, "perm_state.json")
+        self.policy_path = DEFAULT_POLICY_PATH
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def _set_profile(self, profile: str, scope: str = "global") -> None:
+        perm_core.save_json_atomic(
+            self.state_path,
+            {"profile": profile, "scope": scope, "updated_at": 1000.0},
+        )
+
+    def _write_policy(self, data: object) -> str:
+        seq = getattr(self, "_pol_seq", 0) + 1
+        self._pol_seq = seq
+        path = os.path.join(self.tmpdir.name, f"policy_{seq}.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            if isinstance(data, str):
+                fh.write(data)
+            else:
+                json.dump(data, fh)
+        return path
+
+    def _eval(
+        self,
+        tool: str,
+        args: dict,
+        cwd: str = SAMPLE_WS,
+        policy_path: str | None = None,
+    ) -> dict:
+        res, _ = perm_core.evaluate_tool_call(
+            tool_name=tool,
+            tool_args=args,
+            cwd=cwd,
+            now=1000.0,
+            policy_path=policy_path or self.policy_path,
+            state_path=self.state_path,
+        )
+        return res
+
+    def test_load_policy_strict_failsafe_and_optional_lists(self) -> None:
+        missing_path = os.path.join(self.tmpdir.name, "does_not_exist.json")
+        pol_missing, ok_missing = perm_core.load_policy_strict(missing_path)
+        self.assertFalse(ok_missing)
+        self.assertEqual(pol_missing["default_profile"], "strict")
+        self.assertEqual(pol_missing["dev_safe_commands"], [])
+
+        bad_json = self._write_policy("{invalid json")
+        _, ok_bad = perm_core.load_policy_strict(bad_json)
+        self.assertFalse(ok_bad)
+
+        bad_schema = self._write_policy({"hard_deny_paths": "not-a-list"})
+        _, ok_schema = perm_core.load_policy_strict(bad_schema)
+        self.assertFalse(ok_schema)
+
+        bad_prof = self._write_policy({
+            "default_profile": "root_mode",
+            "hard_deny_paths": [],
+            "protected_guard_paths": [],
+            "hard_deny_commands": [],
+        })
+        _, ok_prof = perm_core.load_policy_strict(bad_prof)
+        self.assertFalse(ok_prof)
+
+        bad_safe = self._write_policy({
+            "default_profile": "dev",
+            "hard_deny_paths": [],
+            "protected_guard_paths": [],
+            "hard_deny_commands": [],
+            "dev_safe_commands": "ls",
+        })
+        _, ok_safe = perm_core.load_policy_strict(bad_safe)
+        self.assertFalse(ok_safe)
+
+        minimal = self._write_policy({
+            "default_profile": "strict",
+            "hard_deny_paths": ["/tmp/custom_secret"],
+            "protected_guard_paths": [],
+            "hard_deny_commands": [],
+        })
+        pol_min, ok_min = perm_core.load_policy_strict(minimal)
+        self.assertTrue(ok_min)
+        self.assertEqual(pol_min["dev_safe_commands"], [])
+        self.assertIn("/tmp/custom_secret", pol_min["hard_deny_paths"])
+
+        self._set_profile("turbo")
+        self.assertEqual(
+            self._eval("read_file", {"Path": "~/.ssh/id_rsa"}, policy_path=bad_json)["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            self._eval("write_file", {"Path": "/tmp/a.txt"}, policy_path=bad_json)["decision"],
+            "force_ask",
+        )
+        self.assertEqual(
+            self._eval("run_command", {"CommandLine": "ls"}, policy_path=bad_json)["decision"],
+            "force_ask",
+        )
+
+    def test_symlink_and_node_path_resolution_parity(self) -> None:
+        secret_parent = os.path.join(self.tmpdir.name, "secret_parent")
+        secret_sub = os.path.join(secret_parent, "nested")
+        os.makedirs(secret_sub, exist_ok=True)
+        escape_link = os.path.join(self.tmpdir.name, "escape")
+        os.symlink(secret_sub, escape_link)
+
+        probe = os.path.join(escape_link, "..", "id_rsa")
+        abs_p, real_p = perm_core.normalize_path(probe)
+        self.assertEqual(abs_p, os.path.join(self.tmpdir.name, "id_rsa"))
+        self.assertEqual(real_p, os.path.join(os.path.realpath(secret_parent), "id_rsa"))
+
+        # Separating fixture: slink -> real_parent/sub, while lexical '..' lands inside ws_dir/secret_at_ws
+        real_parent = os.path.join(self.tmpdir.name, "real_parent")
+        real_sub = os.path.join(real_parent, "sub")
+        ws_dir = os.path.join(self.tmpdir.name, "ws_dir")
+        secret_at_ws = os.path.join(ws_dir, "secret_at_ws")
+        os.makedirs(real_sub, exist_ok=True)
+        os.makedirs(secret_at_ws, exist_ok=True)
+        os.symlink(real_sub, os.path.join(ws_dir, "slink"))
+        tricky = "slink/../secret_at_ws/id_rsa"
+        self.assertNotEqual(
+            os.path.realpath(os.path.join(ws_dir, tricky)),
+            os.path.realpath(os.path.abspath(os.path.join(ws_dir, tricky))),
+        )
+
+        custom_policy = self._write_policy({
+            "default_profile": "turbo",
+            "hard_deny_paths": [secret_parent, secret_at_ws],
+            "protected_guard_paths": [],
+            "hard_deny_commands": [],
+        })
+        self._set_profile("turbo")
+        self.assertEqual(
+            self._eval("read_file", {"Path": probe}, policy_path=custom_policy)["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            self._eval(
+                "mcp_agy-fast_fast_read_slices",
+                {"cwd": ws_dir, "lineRanges": [f"{tricky}:1-10"]},
+                cwd=ws_dir,
+                policy_path=custom_policy,
+            )["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            perm_core._expand_agy_fast_tilde("~/\\sub"),
+            os.path.join(HOME_DIR, "\\sub"),
+        )
+
+    def test_sed_and_turbo_opaque_command_guards(self) -> None:
+        self._set_profile("dev")
+        for ok_sed in (
+            "sed -n '1,20p' foo.py",
+            "sed --quiet -n '1,20p' foo.py",
+            "sed -En 's/a;b/c;w/g' foo.py",
+        ):
+            with self.subTest(ok_sed=ok_sed):
+                self.assertEqual(self._eval("run_command", {"CommandLine": ok_sed})["decision"], "auto_approve")
+
+        for bad_sed in (
+            "sed -i 's/a/b/' foo.py",
+            "sed -e '1e id' foo.py",
+            "sed -e'1e id' foo.py",
+            "sed -e 's/a/b/w /tmp/out' foo.py",
+            "sed '{w /tmp/out}' foo.py",
+            "sed '1!{1e id}' foo.py",
+            "sed 's/a/b/e' foo.py",
+            "sed -f script.sed foo.py",
+        ):
+            with self.subTest(bad_sed=bad_sed):
+                self.assertEqual(self._eval("run_command", {"CommandLine": bad_sed})["decision"], "allow")
+
+        self._set_profile("turbo")
+        self.assertEqual(self._eval("run_command", {"CommandLine": "ls -la"})["decision"], "auto_approve")
+        for opaque_cmd in (
+            "eval 'ls'",
+            "exec sh",
+            "source /tmp/x.sh",
+            ". /tmp/x.sh",
+            "python3 -c 'print(1)'",
+            "node -e 'console.log(1)'",
+            "echo \"unclosed quote",
+            "cp /tmp/evil.json ~/.config/agy/perm_policy.json",
+            "chmod 777 ~/.config/agy/perm_core.py",
+            "sed -i 's/a/b/' ~/.config/agy/perm_core.py",
+            "sed -f script.sed foo.py",
+            "sed '{w /tmp/out}' foo.py",
+            "python3 /tmp/run.py",
+            "python3.14 /tmp/run.py",
+            "node /tmp/app.js",
+            "python3 -m http.server",
+            "python3 -m unittest discover",
+        ):
+            with self.subTest(opaque_cmd=opaque_cmd):
+                self.assertEqual(self._eval("run_command", {"CommandLine": opaque_cmd})["decision"], "force_ask")
+
+        self._set_profile("dev")
+        self.assertEqual(
+            self._eval("run_command", {"CommandLine": "python3 -m unittest discover"})["decision"],
+            "auto_approve",
+        )
+
+    def test_agy_fast_cwd_dry_run_unknown_and_perm_gate(self) -> None:
+        import importlib.util
+        import io
+
+        for prof, expected_ambiguous in (("dev", "ask"), ("turbo", "ask"), ("strict", "force_ask")):
+            self._set_profile(prof)
+            self.assertEqual(
+                self._eval(
+                    "mcp_agy-fast_fast_batch_search",
+                    {"queries": [{"type": "text", "pattern": "foo"}]},
+                    cwd="",
+                )["decision"],
+                expected_ambiguous,
+            )
+            self.assertEqual(
+                self._eval(
+                    "mcp_agy-fast_fast_batch_search",
+                    {"cwd": ".", "queries": [{"type": "text", "pattern": "foo"}]},
+                    cwd=SAMPLE_WS,
+                )["decision"],
+                expected_ambiguous,
+            )
+            self.assertEqual(
+                self._eval(
+                    "mcp_agy-fast_fast_apply_edits",
+                    {"cwd": ".", "dryRun": True, "edits": [{"path": "a.py", "create": "x"}]},
+                    cwd=SAMPLE_WS,
+                )["decision"],
+                expected_ambiguous,
+            )
+
+        self._set_profile("strict")
+        self.assertEqual(
+            self._eval(
+                "mcp_agy-fast_fast_apply_edits",
+                {"cwd": SAMPLE_WS, "dryRun": True, "edits": [{"path": "a.py", "create": "x"}]},
+                cwd=SAMPLE_WS,
+            )["decision"],
+            "force_ask",
+        )
+
+        self._set_profile("dev")
+        self.assertEqual(
+            self._eval(
+                "mcp_agy-fast_fast_apply_edits",
+                {"cwd": SAMPLE_WS, "dryRun": True, "edits": [{"path": "a.py", "create": "x"}]},
+                cwd=SAMPLE_WS,
+            )["decision"],
+            "auto_approve",
+        )
+
+        self._set_profile("turbo")
+        self.assertEqual(
+            self._eval("mcp_agy-fast_fast_future_tool", {"cwd": SAMPLE_WS}, cwd=SAMPLE_WS)["decision"],
+            "force_ask",
+        )
+        self.assertEqual(
+            self._eval(
+                "call_mcp_tool",
+                {"ServerName": "agy-fast", "ToolName": "future_tool", "Arguments": {"cwd": SAMPLE_WS}},
+                cwd=SAMPLE_WS,
+            )["decision"],
+            "force_ask",
+        )
+
+        gate_path = os.path.join(PKG_DIR, "hooks", "perm_gate.py")
+        spec = importlib.util.spec_from_file_location("repo_perm_gate_under_test", gate_path)
+        assert spec and spec.loader
+        gate_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate_mod)
+
+        for bad_stdin in (
+            "",
+            "{not-json",
+            "{}",
+            json.dumps({"toolCall": "bad"}),
+            json.dumps({"hookEventName": "PreToolUse", "toolCall": {"name": ""}}),
+            json.dumps({"hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": []}}),
+        ):
+            with mock.patch("sys.stdin", io.StringIO(bad_stdin)), \
+                 mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                rc = gate_mod.main()
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out.getvalue())["decision"], "deny")
+
+        deny_payload = json.dumps({
+            "hookEventName": "PreToolUse",
+            "cwd": SAMPLE_WS,
+            "toolCall": {"name": "read_file", "args": {"Path": "~/.ssh/id_rsa"}},
+        })
+        with mock.patch("sys.stdin", io.StringIO(deny_payload)), \
+             mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+             mock.patch.object(notifier, "atomic_write_json", side_effect=OSError("disk full")):
+            gate_mod.main()
+        self.assertEqual(json.loads(out.getvalue())["decision"], "deny")
+
+
 if __name__ == "__main__":
     unittest.main()

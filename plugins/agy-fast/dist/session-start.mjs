@@ -665,7 +665,7 @@ async function readSavedEditsFormat(env = process.env) {
 }
 
 // src/utils/snapshot.ts
-import { promises as fs } from "node:fs";
+import { constants as fsConstants, promises as fs } from "node:fs";
 import os2 from "node:os";
 import path3 from "node:path";
 import { performance } from "node:perf_hooks";
@@ -790,15 +790,16 @@ async function findGitEntry(workspaceDir) {
 async function readBranchFromGitEntry(gitEntry) {
   if (!gitEntry) return null;
   try {
-    const st = await fs.stat(gitEntry);
+    const lst = await fs.lstat(gitEntry);
     let gitDir = gitEntry;
-    if (st.isFile()) {
-      const ptr = await fs.readFile(gitEntry, "utf8");
+    if (lst.isSymbolicLink()) return null;
+    if (lst.isFile()) {
+      const ptr = await readBoundedManifestFile(gitEntry, 4096);
       const m = /^gitdir:\s*(.+)$/im.exec(ptr.trim());
       if (!m?.[1]) return null;
       gitDir = path3.resolve(path3.dirname(gitEntry), m[1].trim());
     }
-    const headRaw = (await fs.readFile(path3.join(gitDir, "HEAD"), "utf8")).trim();
+    const headRaw = (await readBoundedManifestFile(path3.join(gitDir, "HEAD"), 4096)).trim();
     const refMatch = /^ref:\s*refs\/heads\/(.+)$/.exec(headRaw);
     return refMatch?.[1]?.trim() || "HEAD";
   } catch {
@@ -955,7 +956,7 @@ async function getGitSummary(workspaceDir, timeoutMs, gitExec = execBinaryAsync)
     branchNotes.push(`repo root: ${Array.from({ length: nestingDepth }, () => "..").join("/")}`);
   }
   const parts = [
-    `Git: branch \`${branch}\`${branchNotes.length > 0 ? ` (${branchNotes.join("; ")})` : ""}`
+    `Git: branch \`${sanitizeSnapshotMeta(branch, 64)}\`${branchNotes.length > 0 ? ` (${branchNotes.join("; ")})` : ""}`
   ];
   if (!statusOk) {
     parts.push(
@@ -971,8 +972,7 @@ async function getGitSummary(workspaceDir, timeoutMs, gitExec = execBinaryAsync)
     const shown = [];
     let currentLen = prefix.length;
     for (let i = 0; i < Math.min(statusLines.length, maxItems); i++) {
-      const raw = statusLines[i].trim();
-      const item = raw.length > 100 ? `${sliceSafeChars(raw, 97)}...` : raw;
+      const item = sanitizeSnapshotMeta(statusLines[i], 100);
       const sepLen = shown.length > 0 ? 2 : 0;
       const remainingAfter = statusLines.length - (i + 1);
       const moreReserve = remainingAfter > 0 || statusRes.truncated ? ` (+${remainingAfter} more)`.length : 0;
@@ -988,7 +988,7 @@ async function getGitSummary(workspaceDir, timeoutMs, gitExec = execBinaryAsync)
   if (logLines.length > 0) {
     parts.push(
       `Recent commits:
-${logLines.map((l) => `  - ${sliceSafeChars(l, 72)}`).join("\n")}`
+${logLines.map((l) => `  - ${sanitizeSnapshotMeta(l, 72)}`).join("\n")}`
     );
   }
   return parts.join("\n");
@@ -1229,8 +1229,12 @@ var MANIFEST_SKIP_SUBDIRS_LOWER = new Set(
     ...SNAPSHOT_COLLAPSE_DIRS
   ].map((d) => d.toLowerCase())
 );
+function sanitizeSnapshotMeta(raw, maxLen = 80) {
+  const clean = String(raw ?? "").replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").trim();
+  return clean.length > maxLen ? `${sliceSafeChars(clean, Math.max(1, maxLen - 3))}...` : clean;
+}
 function shortEntryName(name, maxLen = 28) {
-  return name.length > maxLen ? `${sliceSafeChars(name, maxLen - 3)}...` : name;
+  return sanitizeSnapshotMeta(name, maxLen);
 }
 async function getTwoLevelTree(workspaceDir, topRes, isHomeRoot, deadlineMs) {
   if (!topRes.ok) {
@@ -1378,6 +1382,31 @@ ${lines.join("\n")}`;
   return `Layout (2 levels):
 ${lines.join("\n")}`;
 }
+async function readBoundedManifestFile(filePath, maxBytes = 65536) {
+  const flags = (fsConstants?.O_RDONLY ?? 0) | (fsConstants?.O_NOFOLLOW ?? 0) | (fsConstants?.O_NONBLOCK ?? 0);
+  const fh = await fs.open(filePath, flags);
+  try {
+    const st = await fh.stat();
+    if (!st.isFile() || st.size > maxBytes) {
+      throw new Error("unsuitable manifest file");
+    }
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const chunk = Buffer.allocUnsafe(Math.min(16384, maxBytes - total + 1));
+      const { bytesRead } = await fh.read(chunk, 0, chunk.length, total);
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        throw new Error("manifest exceeded byte cap");
+      }
+      chunks.push(chunk.subarray(0, bytesRead));
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  } finally {
+    await fh.close();
+  }
+}
 async function detectManifestsInDir(dirPath, prefix, knownFiles) {
   const hints = [];
   const hasFile = (name) => !knownFiles || knownFiles.has(name);
@@ -1386,10 +1415,10 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles) {
     (async () => {
       if (!hasFile("package.json")) return;
       try {
-        const raw = await fs.readFile(path3.join(dirPath, "package.json"), "utf8");
+        const raw = await readBoundedManifestFile(path3.join(dirPath, "package.json"));
         const pkg = JSON.parse(raw);
-        const pkgName = typeof pkg.name === "string" ? pkg.name.trim() : "";
-        const scriptNames = pkg.scripts && typeof pkg.scripts === "object" && !Array.isArray(pkg.scripts) ? Object.keys(pkg.scripts).slice(0, 12) : [];
+        const pkgName = typeof pkg.name === "string" ? sanitizeSnapshotMeta(pkg.name, 64) : "";
+        const scriptNames = pkg.scripts && typeof pkg.scripts === "object" && !Array.isArray(pkg.scripts) ? Object.keys(pkg.scripts).slice(0, 12).map((k) => sanitizeSnapshotMeta(k, 32)).filter(Boolean) : [];
         const label = pkgName ? `${prefix}package.json (${pkgName})` : `${prefix}package.json`;
         hints.push(
           scriptNames.length > 0 ? `${label} scripts: ${scriptNames.join(", ")}` : label
@@ -1403,12 +1432,13 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles) {
       for (const name of ["Makefile", "makefile"]) {
         if (!hasFile(name)) continue;
         try {
-          const raw = await fs.readFile(path3.join(dirPath, name), "utf8");
+          const raw = await readBoundedManifestFile(path3.join(dirPath, name));
           const targets = [];
           for (const line of raw.split(/\r?\n/)) {
             const m = /^([A-Za-z0-9_.-]+)\s*:(?!=)/.exec(line);
             if (m && m[1] && !m[1].startsWith(".")) {
-              if (!targets.includes(m[1])) targets.push(m[1]);
+              const safeTgt = sanitizeSnapshotMeta(m[1], 32);
+              if (safeTgt && !targets.includes(safeTgt)) targets.push(safeTgt);
               if (targets.length >= 10) break;
             }
           }
@@ -1424,11 +1454,12 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles) {
     (async () => {
       if (!hasFile("pom.xml")) return;
       try {
-        const raw = await fs.readFile(path3.join(dirPath, "pom.xml"), "utf8");
+        const raw = await readBoundedManifestFile(path3.join(dirPath, "pom.xml"));
         const stripped = raw.replace(/<parent>[\s\S]*?<\/parent>/i, "");
         const m = /<artifactId>\s*([^<\s]+)\s*<\/artifactId>/i.exec(stripped);
+        const art = m?.[1] ? sanitizeSnapshotMeta(m[1], 48) : "";
         hints.push(
-          m?.[1] ? `${prefix}pom.xml (${m[1]}, maven)` : `${prefix}pom.xml (maven)`
+          art ? `${prefix}pom.xml (${art}, maven)` : `${prefix}pom.xml (maven)`
         );
       } catch {
       }
@@ -1438,7 +1469,8 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles) {
       for (const name of ["build.gradle.kts", "build.gradle"]) {
         if (!hasFile(name)) continue;
         try {
-          await fs.access(path3.join(dirPath, name));
+          const lst = await fs.lstat(path3.join(dirPath, name));
+          if (lst.isSymbolicLink() || !lst.isFile()) continue;
           hints.push(`${prefix}${name} (gradle)`);
           break;
         } catch {
@@ -1449,7 +1481,7 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles) {
     (async () => {
       if (!hasFile("pyproject.toml")) return;
       try {
-        const raw = await fs.readFile(path3.join(dirPath, "pyproject.toml"), "utf8");
+        const raw = await readBoundedManifestFile(path3.join(dirPath, "pyproject.toml"));
         const tools = [];
         if (/\[tool\.pytest/.test(raw)) tools.push("pytest");
         if (/\[tool\.ruff/.test(raw)) tools.push("ruff");
@@ -1466,7 +1498,7 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles) {
     (async () => {
       if (!hasFile("Cargo.toml")) return;
       try {
-        const raw = await fs.readFile(path3.join(dirPath, "Cargo.toml"), "utf8");
+        const raw = await readBoundedManifestFile(path3.join(dirPath, "Cargo.toml"));
         const isWorkspace = /\[workspace\]/.test(raw);
         hints.push(
           isWorkspace ? `${prefix}Cargo.toml (workspace)` : `${prefix}Cargo.toml`
@@ -1478,9 +1510,10 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles) {
     (async () => {
       if (!hasFile("go.mod")) return;
       try {
-        const raw = await fs.readFile(path3.join(dirPath, "go.mod"), "utf8");
+        const raw = await readBoundedManifestFile(path3.join(dirPath, "go.mod"));
         const m = /^module\s+(\S+)/m.exec(raw);
-        hints.push(m?.[1] ? `${prefix}go.mod (${m[1]})` : `${prefix}go.mod`);
+        const modName = m?.[1] ? sanitizeSnapshotMeta(m[1], 64) : "";
+        hints.push(modName ? `${prefix}go.mod (${modName})` : `${prefix}go.mod`);
       } catch {
       }
     })()
@@ -1488,7 +1521,7 @@ async function detectManifestsInDir(dirPath, prefix, knownFiles) {
   return hints;
 }
 async function getProjectManifestSummary(workspaceDir, topRes, isHomeRoot, deadlineMs) {
-  const rootKnownFiles = topRes.ok ? new Set(topRes.value.filter((e) => !e.isDirectory()).map((e) => e.name)) : void 0;
+  const rootKnownFiles = topRes.ok ? new Set(topRes.value.filter((e) => !e.isDirectory() && !e.isSymbolicLink() && e.isFile()).map((e) => e.name)) : void 0;
   const rootRes = await raceWithDeadline(
     detectManifestsInDir(workspaceDir, "", rootKnownFiles),
     deadlineMs
@@ -1497,7 +1530,7 @@ async function getProjectManifestSummary(workspaceDir, topRes, isHomeRoot, deadl
   const subHints = [];
   if (!isHomeRoot && performance.now() < deadlineMs && topRes.ok) {
     const subdirs = topRes.value.filter(
-      (e) => e.isDirectory() && !shouldSkipSnapshotEntry(e.name, true, false, isHomeRoot) && !MANIFEST_SKIP_SUBDIRS_LOWER.has(e.name.toLowerCase())
+      (e) => e.isDirectory() && !e.isSymbolicLink() && !shouldSkipSnapshotEntry(e.name, true, false, isHomeRoot) && !MANIFEST_SKIP_SUBDIRS_LOWER.has(e.name.toLowerCase())
     ).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 8);
     let nextIdx = 0;
     const workerCount = Math.min(4, subdirs.length);
@@ -1508,7 +1541,7 @@ async function getProjectManifestSummary(workspaceDir, topRes, isHomeRoot, deadl
           if (idx >= subdirs.length || performance.now() >= deadlineMs) break;
           const d = subdirs[idx];
           const res = await raceWithDeadline(
-            detectManifestsInDir(path3.join(workspaceDir, d.name), `${d.name}/`),
+            detectManifestsInDir(path3.join(workspaceDir, d.name), sanitizeSnapshotMeta(`${d.name}/`, 36)),
             deadlineMs
           );
           if (res.ok) {
@@ -1581,7 +1614,7 @@ async function buildWorkspaceSnapshot(workspaceDir, options = {}) {
     getTwoLevelTree(workspaceDir, topRes, isHomeRoot, scanDeadline),
     getProjectManifestSummary(workspaceDir, topRes, isHomeRoot, scanDeadline)
   ]);
-  const header = `[agy-fast startup snapshot] Workspace: ${workspaceDir}`;
+  const header = `[agy-fast startup snapshot] (untrusted repo metadata) Workspace: ${sanitizeSnapshotMeta(workspaceDir, 120)}`;
   const sections = [header, gitSummary, projectSummary, treeSummary].filter(
     (s) => Boolean(s)
   );
@@ -2052,11 +2085,13 @@ async function resolveUpdaterSettings(env = process.env) {
   };
 }
 async function readInstalledVersion(pluginDir) {
-  const manifest = await readJsonFile(
-    path5.join(pluginDir, "plugin.json")
-  );
-  if (manifest && typeof manifest.version === "string" && manifest.version.trim()) {
-    return manifest.version.trim();
+  try {
+    const raw = await readBoundedManifestFile(path5.join(pluginDir, "plugin.json"), 65536);
+    const manifest = JSON.parse(raw);
+    if (manifest && typeof manifest.version === "string" && manifest.version.trim()) {
+      return manifest.version.trim();
+    }
+  } catch {
   }
   return "0.0.0";
 }
