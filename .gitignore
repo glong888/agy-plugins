@@ -1,0 +1,30 @@
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Node / JS build caches
+node_modules/
+npm-debug.log*
+
+# Local runtime state, secrets, caches & personal overrides
+perm_state.json
+perm_policy.json
+sync.json
+upload-state.json
+titles.json
+*.local.json
+.env
+.env.*
+!.env.example
+cache/
+tmp/
+*.log
+*.tmp
+*.bak
+*.bak.*
+
+# OS artifacts
+.DS_Store
+Thumbs.db

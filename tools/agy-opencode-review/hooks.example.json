@@ -1,0 +1,24 @@
+{
+  "agy-gpt-review-gate": {
+    "enabled": true,
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file|call_mcp_tool|mcp_agy-fast_fast_apply_edits|mcp_agy_fast_fast_apply_edits",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${HOME}/.local/share/agy-opencode-review/stop_hook.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "${HOME}/.local/share/agy-opencode-review/stop_hook.py",
+        "timeout": 10
+      }
+    ]
+  }
+}

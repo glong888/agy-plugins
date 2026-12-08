@@ -1,0 +1,14 @@
+# Local config, caches, secrets & OS artifacts (NEVER commit personal tokens/data)
+sync.json
+upload-state.json
+*.local.json
+.env
+.env.*
+cache/
+node_modules/
+plugin/src/node_modules/
+plugin/src/package-lock.json
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

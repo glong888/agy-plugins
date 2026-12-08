@@ -1,0 +1,2349 @@
+#!/usr/bin/env python3
+"""Interactive Antigravity CLI (agy) session manager, project launcher & cleaner.
+
+Commands:
+  agys                      Open Sweet-themed fzf interactive session manager
+  agys -p / --here          Open manager filtered to current directory
+  agys -s / --size          Open manager sorted by disk usage (largest first)
+  agys -f <query>           Open manager directly in full-text chat body search mode
+  agys ls [--here] [--all]  Print color-aligned table of saved conversations
+  agys go <query>           Fuzzy match a session, cd to its workspace & resume
+  agys new [query]          cd to a matched project's workspace & start a NEW session
+  agys rename <id> <title>  Rename a session (syncs with agy /resume)
+  agys slim <id...>         Losslessly clean scratch/ & precompact backups
+  agys rm <id...>           Safely delete idle sessions via `agy conversations clean`
+  agys clean-orphans        Clean empty 0-step & orphaned subagent conversations
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+AGY_DATA_DIR = Path(os.environ.get("AGY_DATA_DIR", str(Path.home() / ".gemini" / "antigravity-cli")))
+CUSTOM_TITLES_PATH = Path.home() / ".local" / "share" / "agys" / "titles.json"
+AGY_BIN = os.environ.get("AGY_BIN") or shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
+FZF_BIN = os.environ.get("FZF_BIN") or shutil.which("fzf") or "/usr/bin/fzf"
+SELF_BIN = os.path.abspath(__file__)
+
+# Exact Sweet Konsole 24-bit palette (consistent with ~/.config/agy/statusline.py)
+RST = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+C_MINT = "\033[38;2;113;247;159m"    # #71f79f - active / ok
+C_CYAN = "\033[38;2;0;193;228m"      # #00c1e4 - highlight / workspace
+C_BLUE = "\033[38;2;124;183;255m"    # #7cb7ff - title / heading
+C_PURPLE = "\033[38;2;199;77;237m"   # #c74ded - tags / child
+C_GOLD = "\033[38;2;249;220;92m"     # #f9dc5c - warning / size
+C_RED = "\033[38;2;237;37;78m"       # #ed254e - danger / missing
+C_TEXT = "\033[38;2;214;219;230m"    # #d6dbe6 - primary text
+C_MUTED = "\033[38;2;118;127;152m"   # #767f98 - secondary text
+C_TRACK = "\033[38;2;56;62;86m"      # #383e56 - dividers
+
+ALERT_BG = "\033[1;38;2;255;255;255;48;2;215;38;72m"
+WARN_BG = "\033[1;38;2;22;25;37;48;2;249;220;92m"
+OK_BG = "\033[1;38;2;22;25;37;48;2;113;247;159m"
+INFO_BG = "\033[1;38;2;22;25;37;48;2;0;193;228m"
+
+DEFAULT_BORDER_LABEL = " Antigravity (agy) 会话管理器 "
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;:]*[A-Za-z]")
+PBTXT_TITLE_RE = re.compile(r'title\s*:\s*"((?:[^"\\]|\\.)*)"')
+PBTXT_ARCHIVED_RE = re.compile(r"archived\s*:\s*true\b", re.IGNORECASE)
+USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+TAG_STRIP_RE = re.compile(r"</?[A-Z_]+>")
+FTS_WORD_RE = re.compile(r"[\w\u4e00-\u9fff]+", re.UNICODE)
+
+# Generic auto-titles & trivial greetings that should be bypassed in favor of the first real question
+GENERIC_TITLES = frozenset({
+    "simple greeting",
+    "casual greeting",
+    "greeting",
+    "untitled",
+    "(untitled)",
+    "create a plan",
+    "new conversation",
+    "hello",
+    "hallo",
+    "hi",
+})
+TRIVIAL_PROMPTS = frozenset({
+    "hi", "hello", "hallo", "hey", "yo",
+    "你好", "您好", "在吗", "哈喽", "嗨",
+    "test", "测试", "666", "?", "？",
+    "/plan", "/help", "/perm", "/fast",
+    "<voice_instructions>",
+})
+
+
+@dataclass
+class Session:
+    conv_id: str
+    title: str
+    raw_auto_title: str
+    custom_title: bool
+    preview: str
+    workspace: str
+    workspace_exists: bool
+    modified_ts: float
+    step_count: int
+    db_bytes: int
+    scratch_bytes: int
+    media_log_bytes: int
+    backup_bytes: int
+    active: bool
+    active_pid: int
+    active_tty: str
+    archived: bool
+    parent_id: str
+    nesting_depth: int
+    children_ids: list[str] = field(default_factory=list)
+    children_size_bytes: int = 0
+    children_slim_bytes: int = 0
+
+    @property
+    def is_subagent(self) -> bool:
+        return bool(self.parent_id) or self.nesting_depth > 0
+
+    @property
+    def size_bytes(self) -> int:
+        return self.db_bytes + self.scratch_bytes + self.media_log_bytes + self.backup_bytes
+
+    @property
+    def total_size_bytes(self) -> int:
+        return self.size_bytes + self.children_size_bytes
+
+    @property
+    def slim_reclaimable_bytes(self) -> int:
+        return self.scratch_bytes + self.backup_bytes + self.children_slim_bytes
+
+    @property
+    def short_id(self) -> str:
+        return self.conv_id[:8]
+
+    @property
+    def project_label(self) -> str:
+        if not self.workspace:
+            return "(未知目录)"
+        home = str(Path.home())
+        norm = self.workspace.rstrip("/") or "/"
+        if norm == home:
+            return "~"
+        return os.path.basename(norm) or norm
+
+    @property
+    def active_badge_detail(self) -> str:
+        parts: list[str] = []
+        if self.active_tty:
+            parts.append(f"终端 {self.active_tty}")
+        if self.active_pid > 0:
+            parts.append(f"PID {self.active_pid}")
+        return " · ".join(parts) if parts else "另一终端"
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Session:
+        return cls(**data)
+
+
+# ---------------------------------------------------------------------------
+# Display width & text formatting helpers
+# ---------------------------------------------------------------------------
+
+def sanitize_single_line(text: str) -> str:
+    if not text:
+        return ""
+    return re.sub(r"[\t\r\n]+", " ", text).strip()
+
+
+def display_width(text: str) -> int:
+    clean = ANSI_RE.sub("", text)
+    width = 0
+    for ch in clean:
+        if unicodedata.combining(ch):
+            continue
+        eaw = unicodedata.east_asian_width(ch)
+        width += 2 if eaw in ("W", "F") else 1
+    return width
+
+
+def truncate_width(text: str, max_w: int) -> str:
+    if max_w <= 0:
+        return ""
+    if display_width(text) <= max_w:
+        return text
+    if max_w == 1:
+        return "…"
+    out: list[str] = []
+    cur = 0
+    limit = max_w - 1
+    for ch in text:
+        w = 0 if unicodedata.combining(ch) else (2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1)
+        if cur + w > limit:
+            break
+        out.append(ch)
+        cur += w
+    return "".join(out) + "…"
+
+
+def pad_right(text: str, target_w: int) -> str:
+    pad = target_w - display_width(text)
+    return text + (" " * pad if pad > 0 else "")
+
+
+def fmt_size(num_bytes: int) -> str:
+    if num_bytes <= 0:
+        return "0B"
+    n = float(num_bytes)
+    for unit in ("B", "K", "M", "G"):
+        if n < 1024.0 or unit == "G":
+            if unit == "B":
+                return f"{int(n)}B"
+            if n >= 100:
+                return f"{n:.0f}{unit}"
+            return f"{n:.1f}{unit}"
+        n /= 1024.0
+    return f"{n:.1f}G"
+
+
+def fmt_time(ts: float, now_dt: dt.datetime | None = None) -> str:
+    if ts <= 0:
+        return "---- --:--"
+    local_dt = dt.datetime.fromtimestamp(ts).astimezone()
+    ref = now_dt or dt.datetime.now().astimezone()
+    if local_dt.date() == ref.date():
+        return f"今天 {local_dt.strftime('%H:%M')}"
+    if local_dt.date() == (ref.date() - dt.timedelta(days=1)):
+        return f"昨天 {local_dt.strftime('%H:%M')}"
+    if local_dt.year == ref.year:
+        return local_dt.strftime("%m-%d %H:%M")
+    return local_dt.strftime("%Y-%m-%d")
+
+
+def fmt_full_time(ts: float) -> str:
+    if ts <= 0:
+        return "未知"
+    return dt.datetime.fromtimestamp(ts).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def wrap_by_width(text: str, max_w: int) -> list[str]:
+    if max_w < 10:
+        max_w = 10
+    lines: list[str] = []
+    for raw_para in text.splitlines() or [""]:
+        if not raw_para.strip():
+            lines.append("")
+            continue
+        cur: list[str] = []
+        w = 0
+        for ch in raw_para:
+            cw = 0 if unicodedata.combining(ch) else (2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1)
+            if w + cw > max_w and cur:
+                lines.append("".join(cur))
+                cur = [ch]
+                w = cw
+            else:
+                cur.append(ch)
+                w += cw
+        if cur:
+            lines.append("".join(cur))
+    return lines
+
+
+def is_trivial_text(text: str) -> bool:
+    s = sanitize_single_line(text).lower().strip("。.!！?？~～ ")
+    return (not s) or (s in GENERIC_TITLES) or (s in TRIVIAL_PROMPTS) or (len(s) <= 2 and s.isascii())
+
+
+# ---------------------------------------------------------------------------
+# Custom titles & annotation pbtxt helpers
+# ---------------------------------------------------------------------------
+
+def load_custom_titles() -> dict[str, str]:
+    if not CUSTOM_TITLES_PATH.is_file():
+        return {}
+    try:
+        data = json.loads(CUSTOM_TITLES_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): sanitize_single_line(str(v)) for k, v in data.items() if str(v).strip()}
+    except Exception:
+        pass
+    return {}
+
+
+def save_session_title(conv_id: str, new_title: str, data_dir: Path = AGY_DATA_DIR) -> None:
+    clean_t = sanitize_single_line(new_title)
+    CUSTOM_TITLES_PATH.parent.mkdir(parents=True, exist_ok=True)
+    titles = load_custom_titles()
+    if clean_t:
+        titles[conv_id] = clean_t
+    else:
+        titles.pop(conv_id, None)
+    tmp_t = CUSTOM_TITLES_PATH.with_suffix(".tmp")
+    tmp_t.write_text(json.dumps(titles, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_t, CUSTOM_TITLES_PATH)
+
+    # Also sync to ~/.gemini/antigravity-cli/annotations/<id>.pbtxt so `agy /resume` sees it!
+    ann_dir = data_dir / "annotations"
+    if ann_dir.is_dir() and clean_t:
+        pb_path = ann_dir / f"{conv_id}.pbtxt"
+        escaped = clean_t.replace("\\", "\\\\").replace('"', '\\"')
+        new_field = f'title:"{escaped}"'
+        existing = ""
+        if pb_path.is_file():
+            try:
+                existing = pb_path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                existing = ""
+        if existing and PBTXT_TITLE_RE.search(existing):
+            updated = PBTXT_TITLE_RE.sub(lambda _: new_field, existing, count=1)
+        elif existing.strip():
+            updated = existing.rstrip() + "\n" + new_field + "\n"
+        else:
+            updated = new_field
+        try:
+            tmp_pb = pb_path.with_suffix(f".{os.getpid()}.tmp")
+            tmp_pb.write_text(updated, encoding="utf-8")
+            os.replace(tmp_pb, pb_path)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Fast /proc/locks active session + PID + TTY detection
+# ---------------------------------------------------------------------------
+
+def scan_proc_flock_holders() -> dict[int, int]:
+    """Return {inode: pid} for all active FLOCK advisory write locks in /proc/locks (<0.5ms)."""
+    holders: dict[int, int] = {}
+    try:
+        with open("/proc/locks", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if "FLOCK" not in line:
+                    continue
+                parts = line.split()
+                # Format: 1: FLOCK ADVISORY WRITE <pid> <maj>:<min>:<ino> 0 EOF
+                if len(parts) < 6:
+                    continue
+                try:
+                    pid = int(parts[4])
+                    ino = int(parts[5].split(":")[-1])
+                    if pid > 0 and pid != os.getpid():
+                        holders[ino] = pid
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    return holders
+
+
+def resolve_pid_tty(pid: int) -> str:
+    if pid <= 0:
+        return ""
+    for fd_num in (0, 1, 2):
+        try:
+            target = os.readlink(f"/proc/{pid}/fd/{fd_num}")
+            if target.startswith("/dev/pts/"):
+                return target[len("/dev/") :]
+            if target.startswith("/dev/tty"):
+                return target[len("/dev/") :]
+        except OSError:
+            continue
+    return ""
+
+
+def detect_active_lock(lock_path: Path, inode_holders: dict[int, int]) -> tuple[bool, int, str]:
+    if not lock_path.is_file():
+        return False, 0, ""
+    try:
+        ino = lock_path.stat().st_ino
+    except OSError:
+        return False, 0, ""
+
+    pid = inode_holders.get(ino, 0)
+    if pid > 0:
+        return True, pid, resolve_pid_tty(pid)
+
+    # Fallback non-blocking flock probe in case /proc/locks format differs
+    fd = None
+    try:
+        fd = os.open(str(lock_path), os.O_RDONLY)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False, 0, ""
+    except BlockingIOError:
+        return True, 0, ""
+    except OSError:
+        return False, 0, ""
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Metadata, disk breakdown, transcript & FTS5 helpers
+# ---------------------------------------------------------------------------
+
+def parse_db_timestamp(raw: str | None) -> float:
+    if not raw or not isinstance(raw, str):
+        return 0.0
+    s = raw.strip()
+    if not s or s.startswith("0001-01-01"):
+        return 0.0
+    s = re.sub(r"(\.\d{6})\d+", r"\1", s)
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(s)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.timestamp()
+    except ValueError:
+        return 0.0
+
+
+def decode_workspace_uris(raw_json: str | None) -> str:
+    if not raw_json:
+        return ""
+    try:
+        uris = json.loads(raw_json)
+    except Exception:
+        return ""
+    if not isinstance(uris, list) or not uris:
+        return ""
+    for item in uris:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        s = item.strip()
+        if s.startswith("file://"):
+            parsed = urlparse(s)
+            path = unquote(parsed.path)
+            if path:
+                return os.path.normpath(path)
+        else:
+            return os.path.normpath(unquote(s))
+    return ""
+
+
+def parse_annotation(pbtxt_path: Path) -> tuple[str, bool]:
+    if not pbtxt_path.is_file():
+        return "", False
+    try:
+        content = pbtxt_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return "", False
+    title = ""
+    m = PBTXT_TITLE_RE.search(content)
+    if m:
+        raw_t = m.group(1)
+        if raw_t and any(ord(c) > 127 for c in raw_t):
+            title = raw_t.replace('\\"', '"').replace("\\n", " ").replace("\\\\", "\\")
+        else:
+            try:
+                title = bytes(raw_t, "utf-8").decode("unicode_escape")
+            except Exception:
+                title = raw_t.replace('\\"', '"').replace("\\\\", "\\")
+    archived = bool(PBTXT_ARCHIVED_RE.search(content))
+    return sanitize_single_line(title), archived
+
+
+def dir_size_bytes(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    if path.is_file():
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        else:
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return total
+
+
+def compute_session_breakdown(conv_id: str, data_dir: Path) -> tuple[int, int, int, int, float]:
+    """Return (db_bytes, scratch_bytes, media_log_bytes, backup_bytes, latest_mtime)."""
+    db_b = 0
+    scratch_b = 0
+    media_b = 0
+    backup_b = 0
+    latest_mtime = 0.0
+
+    conv_dir = data_dir / "conversations"
+    for suffix in (".db", ".db-wal", ".db-shm", ".pb"):
+        p = conv_dir / f"{conv_id}{suffix}"
+        if p.is_file():
+            try:
+                st = p.stat()
+                db_b += st.st_size
+                latest_mtime = max(latest_mtime, st.st_mtime)
+            except OSError:
+                pass
+
+    pre_dir = data_dir / "conversations_precompact"
+    if pre_dir.is_dir():
+        for suffix in (".db", ".db-wal", ".db-shm"):
+            bp = pre_dir / f"{conv_id}{suffix}"
+            if bp.is_file():
+                try:
+                    backup_b += bp.stat().st_size
+                except OSError:
+                    pass
+
+    brain_dir = data_dir / "brain" / conv_id
+    if brain_dir.is_dir():
+        try:
+            latest_mtime = max(latest_mtime, brain_dir.stat().st_mtime)
+            with os.scandir(brain_dir) as it:
+                for entry in it:
+                    if entry.is_symlink():
+                        continue
+                    sub_p = Path(entry.path)
+                    if entry.name == "scratch" and entry.is_dir(follow_symlinks=False):
+                        scratch_b += dir_size_bytes(sub_p)
+                    else:
+                        media_b += dir_size_bytes(sub_p)
+        except OSError:
+            pass
+
+    return db_b, scratch_b, media_b, backup_b, latest_mtime
+
+
+def extract_user_text(raw_content: str) -> str:
+    if not raw_content:
+        return ""
+    m = USER_REQ_RE.search(raw_content)
+    text = m.group(1) if m else raw_content
+    text = TAG_STRIP_RE.sub("", text)
+    return text.strip()
+
+
+def find_first_meaningful_prompt(conv_id: str, data_dir: Path = AGY_DATA_DIR) -> str:
+    """Scan the beginning of transcript.jsonl for the first non-trivial user prompt."""
+    tpath = data_dir / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    if not tpath.is_file():
+        return ""
+    try:
+        with tpath.open("rb") as f:
+            raw = f.read(98304).decode("utf-8", errors="ignore")
+    except OSError:
+        return ""
+
+    fallback = ""
+    checked = 0
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if obj.get("type") != "USER_INPUT":
+            continue
+        txt = sanitize_single_line(extract_user_text(str(obj.get("content") or "")))
+        if not txt:
+            continue
+        if not fallback:
+            fallback = txt
+        if not is_trivial_text(txt):
+            return txt
+        checked += 1
+        if checked >= 8:
+            break
+    return fallback
+
+
+def read_transcript_turns(conv_id: str, data_dir: Path = AGY_DATA_DIR, max_turns: int = 4) -> list[tuple[str, str]]:
+    tpath = data_dir / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    if not tpath.is_file():
+        return []
+    try:
+        size = tpath.stat().st_size
+        read_bytes = min(size, 131072)
+        with tpath.open("rb") as f:
+            if size > read_bytes:
+                f.seek(size - read_bytes)
+            raw = f.read().decode("utf-8", errors="ignore")
+    except OSError:
+        return []
+
+    turns_rev: list[tuple[str, str]] = []
+    lines = raw.splitlines()
+    # If we seeked mid-file, drop potentially partial first line
+    if size > read_bytes and lines:
+        lines = lines[1:]
+    for line in reversed(lines):
+        if '"USER_INPUT"' not in line and '"PLANNER_RESPONSE"' not in line:
+            continue
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        typ = obj.get("type")
+        if typ == "USER_INPUT":
+            txt = extract_user_text(str(obj.get("content") or ""))
+            if txt:
+                turns_rev.append(("你", sanitize_single_line(txt)))
+        elif typ == "PLANNER_RESPONSE":
+            resp = str(obj.get("response") or obj.get("content") or "").strip()
+            if resp:
+                turns_rev.append(("AI", sanitize_single_line(resp)))
+        if len(turns_rev) >= max_turns:
+            break
+    turns_rev.reverse()
+    return turns_rev
+
+
+def build_fts_match_expr(raw_query: str) -> str:
+    tokens = FTS_WORD_RE.findall(raw_query)
+    if not tokens:
+        return ""
+    return " AND ".join(f'"{t}"*' for t in tokens[:6])
+
+
+def search_fts_ids(raw_query: str, data_dir: Path = AGY_DATA_DIR) -> set[str]:
+    """Fast (<1ms) FTS5 lookup returning only matching conversation_ids without snippet overhead."""
+    expr = build_fts_match_expr(raw_query)
+    if not expr:
+        return set()
+    db_path = data_dir / "conversation_summaries.db"
+    if not db_path.is_file():
+        return set()
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5)
+        rows = conn.execute(
+            "SELECT DISTINCT conversation_id FROM conversations_fts WHERE conversations_fts MATCH ?",
+            (expr,),
+        ).fetchall()
+        return {str(r[0]) for r in rows if r and r[0]}
+    except sqlite3.Error:
+        return set()
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def search_fts_snippets(
+    raw_query: str,
+    target_ids: list[str],
+    data_dir: Path = AGY_DATA_DIR,
+) -> list[str]:
+    """Return highlighted snippets strictly for `target_ids` (fast single-session preview)."""
+    expr = build_fts_match_expr(raw_query)
+    if not expr or not target_ids:
+        return []
+    db_path = data_dir / "conversation_summaries.db"
+    if not db_path.is_file():
+        return []
+
+    placeholders = ",".join("?" for _ in target_ids)
+    snippets: list[str] = []
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5)
+        cur = conn.execute(
+            f"""
+            SELECT snippet(conversations_fts, 13, '⟪', '⟫', '…', 20),
+                   snippet(conversations_fts, 14, '⟪', '⟫', '…', 20)
+            FROM conversations_fts
+            WHERE conversations_fts MATCH ? AND conversation_id IN ({placeholders})
+            LIMIT 8
+            """,
+            (expr, *target_ids),
+        )
+        for u_snip, a_snip in cur.fetchall():
+            for role, snip in (("你", u_snip), ("AI", a_snip)):
+                if snip and "⟪" in str(snip):
+                    clean_s = f"{role}: {sanitize_single_line(extract_user_text(str(snip)))}"
+                    if clean_s not in snippets:
+                        snippets.append(clean_s)
+                    if len(snippets) >= 4:
+                        return snippets
+    except sqlite3.Error:
+        return []
+    finally:
+        if conn is not None:
+            conn.close()
+    return snippets
+
+
+# ---------------------------------------------------------------------------
+# Session loading & fast JSON caching
+# ---------------------------------------------------------------------------
+
+def load_sessions(data_dir: Path = AGY_DATA_DIR) -> list[Session]:
+    db_path = data_dir / "conversation_summaries.db"
+    conv_dir = data_dir / "conversations"
+    ann_dir = data_dir / "annotations"
+    pres_dir = data_dir / "presence"
+
+    custom_titles = load_custom_titles()
+    inode_holders = scan_proc_flock_holders()
+
+    db_rows: dict[str, dict[str, Any]] = {}
+    archived_map: dict[str, bool] = {}
+
+    if db_path.is_file():
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        except sqlite3.Error:
+            try:
+                conn = sqlite3.connect(str(db_path), timeout=2.0)
+            except sqlite3.Error:
+                conn = None
+        if conn is not None:
+            try:
+                cur = conn.execute(
+                    """
+                    SELECT conversation_id, title, preview, step_count,
+                           last_modified_time, workspace_uris,
+                           parent_conversation_id, nesting_depth, status
+                    FROM conversation_summaries
+                    """
+                )
+                for row in cur.fetchall():
+                    cid = str(row[0] or "").strip()
+                    if not cid:
+                        continue
+                    db_rows[cid] = {
+                        "title": str(row[1] or ""),
+                        "preview": str(row[2] or ""),
+                        "step_count": int(row[3] or 0),
+                        "last_modified_time": str(row[4] or ""),
+                        "workspace_uris": str(row[5] or ""),
+                        "parent_id": str(row[6] or "").strip(),
+                        "nesting_depth": int(row[7] or 0),
+                        "status": str(row[8] or ""),
+                    }
+                try:
+                    for cid, arch in conn.execute(
+                        "SELECT DISTINCT conversation_id, MAX(archived) FROM conversations_fts GROUP BY conversation_id"
+                    ):
+                        if cid:
+                            archived_map[str(cid)] = bool(arch)
+                except sqlite3.Error:
+                    pass
+            except sqlite3.Error:
+                pass
+            finally:
+                conn.close()
+
+    disk_ids: set[str] = set()
+    if conv_dir.is_dir():
+        try:
+            with os.scandir(conv_dir) as it:
+                for entry in it:
+                    if entry.is_file() and entry.name.endswith(".db"):
+                        disk_ids.add(entry.name[:-3])
+        except OSError:
+            pass
+
+    all_ids = disk_ids if disk_ids else set(db_rows.keys())
+
+    last_ws_by_id: dict[str, str] = {}
+    last_cache = data_dir / "cache" / "last_conversations.json"
+    if last_cache.is_file():
+        try:
+            raw_map = json.loads(last_cache.read_text(encoding="utf-8"))
+            if isinstance(raw_map, dict):
+                for ws_path, cid in raw_map.items():
+                    if isinstance(ws_path, str) and isinstance(cid, str):
+                        last_ws_by_id[cid] = os.path.normpath(ws_path)
+        except Exception:
+            pass
+
+    sessions_by_id: dict[str, Session] = {}
+    for cid in all_ids:
+        meta = db_rows.get(cid, {})
+        ann_title, ann_arch = parse_annotation(ann_dir / f"{cid}.pbtxt")
+        db_title = sanitize_single_line(meta.get("title", ""))
+        raw_auto = ann_title or db_title
+        preview = sanitize_single_line(extract_user_text(meta.get("preview", "")))
+
+        workspace = decode_workspace_uris(meta.get("workspace_uris", "")) or last_ws_by_id.get(cid, "")
+        ws_exists = bool(workspace) and os.path.isdir(workspace)
+
+        db_b, scratch_b, media_b, backup_b, file_mtime = compute_session_breakdown(cid, data_dir)
+        db_ts = parse_db_timestamp(meta.get("last_modified_time", ""))
+        mod_ts = max(db_ts, file_mtime) if db_ts > 0 else file_mtime
+
+        lock_active, pid, tty = detect_active_lock(pres_dir / f"{cid}.lock", inode_holders)
+        active = lock_active or meta.get("status") == "CASCADE_RUN_STATUS_RUNNING"
+        archived = ann_arch or archived_map.get(cid, False)
+        parent_id = meta.get("parent_id", "")
+        nesting_depth = int(meta.get("nesting_depth", 0))
+        is_sub = bool(parent_id) or nesting_depth > 0
+
+        # Smart title resolution: Custom > Non-generic Auto > Non-trivial Preview > Transcript 1st real prompt
+        user_custom = custom_titles.get(cid, "")
+        has_custom = bool(user_custom)
+        if user_custom:
+            title = user_custom
+        elif raw_auto and not is_trivial_text(raw_auto):
+            title = raw_auto
+        elif preview and not is_trivial_text(preview):
+            title = truncate_width(preview, 54)
+        elif not is_sub:
+            real_q = find_first_meaningful_prompt(cid, data_dir=data_dir)
+            if real_q and not is_trivial_text(real_q):
+                title = truncate_width(real_q, 54)
+            else:
+                title = raw_auto or (truncate_width(preview, 54) if preview else "")
+        else:
+            title = raw_auto
+
+        sessions_by_id[cid] = Session(
+            conv_id=cid,
+            title=title,
+            raw_auto_title=raw_auto,
+            custom_title=has_custom,
+            preview=preview,
+            workspace=workspace,
+            workspace_exists=ws_exists,
+            modified_ts=mod_ts,
+            step_count=int(meta.get("step_count", 0)),
+            db_bytes=db_b,
+            scratch_bytes=scratch_b,
+            media_log_bytes=media_b,
+            backup_bytes=backup_b,
+            active=active,
+            active_pid=pid,
+            active_tty=tty,
+            archived=archived,
+            parent_id=parent_id,
+            nesting_depth=nesting_depth,
+        )
+
+    def find_root(cid: str) -> str | None:
+        seen = {cid}
+        cur = sessions_by_id.get(cid)
+        while cur and cur.parent_id:
+            pid_s = cur.parent_id
+            if pid_s in seen:
+                break
+            seen.add(pid_s)
+            parent = sessions_by_id.get(pid_s)
+            if parent is None:
+                return None
+            if not parent.parent_id and parent.nesting_depth == 0:
+                return pid_s
+            cur = parent
+        return None
+
+    for s in sessions_by_id.values():
+        if s.is_subagent:
+            root_id = find_root(s.conv_id)
+            if root_id and root_id in sessions_by_id:
+                root = sessions_by_id[root_id]
+                root.children_ids.append(s.conv_id)
+                root.children_size_bytes += s.size_bytes
+                root.children_slim_bytes += s.scratch_bytes + s.backup_bytes
+                if not s.title:
+                    root_label = root.title or root.short_id
+                    s.title = f"[子Agent] 属于 {truncate_width(root_label, 34)}"
+            elif not s.title:
+                s.title = "[孤儿子Agent会话]"
+        elif not s.title:
+            s.title = "(空会话)"
+
+    result = list(sessions_by_id.values())
+    result.sort(key=lambda x: (1 if x.active else 0, x.modified_ts), reverse=True)
+    return result
+
+
+def write_sessions_cache(cache_path: str, sessions: list[Session]) -> None:
+    payload = [s.to_dict() for s in sessions]
+    tmp = f"{cache_path}.{os.getpid()}.tmp"
+    Path(tmp).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, cache_path)
+
+
+def read_sessions_cached(cache_path: str | None) -> list[Session]:
+    if cache_path and os.path.isfile(cache_path):
+        try:
+            raw = json.loads(Path(cache_path).read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                return [Session.from_dict(item) for item in raw if isinstance(item, dict)]
+        except Exception:
+            pass
+    sessions = load_sessions()
+    if cache_path:
+        try:
+            write_sessions_cache(cache_path, sessions)
+        except OSError:
+            pass
+    return sessions
+
+
+# ---------------------------------------------------------------------------
+# Filtering, sorting, row formatting & fast preview
+# ---------------------------------------------------------------------------
+
+def filter_and_sort_sessions(
+    sessions: list[Session],
+    *,
+    show_all: bool = False,
+    here_only: bool = False,
+    cwd: str | None = None,
+    sort_by: str = "time",
+    fts_ids: set[str] | None = None,
+) -> list[Session]:
+    norm_cwd = os.path.realpath(cwd) if cwd else ""
+    by_id = {s.conv_id: s for s in sessions}
+
+    # If a child subagent matches FTS while show_all is False, surface its root parent!
+    effective_fts: set[str] | None = None
+    if fts_ids is not None:
+        effective_fts = set()
+        for hid in fts_ids:
+            effective_fts.add(hid)
+            cur = by_id.get(hid)
+            while cur and cur.parent_id and cur.parent_id in by_id:
+                cur = by_id[cur.parent_id]
+                effective_fts.add(cur.conv_id)
+
+    out: list[Session] = []
+    for s in sessions:
+        if not show_all and s.is_subagent:
+            continue
+        if here_only and norm_cwd:
+            ws_real = os.path.realpath(s.workspace) if s.workspace and os.path.exists(s.workspace) else s.workspace
+            if ws_real != norm_cwd and os.path.normpath(s.workspace) != os.path.normpath(cwd or ""):
+                continue
+        if effective_fts is not None and s.conv_id not in effective_fts:
+            continue
+        out.append(s)
+
+    if sort_by == "size":
+        out.sort(key=lambda x: (x.total_size_bytes if not x.is_subagent else x.size_bytes, x.modified_ts), reverse=True)
+    else:
+        out.sort(key=lambda x: (1 if x.active else 0, x.modified_ts), reverse=True)
+    return out
+
+
+def format_fzf_row(s: Session, list_width: int, now_dt: dt.datetime) -> str:
+    time_w = 11
+    proj_w = 15 if list_width >= 68 else 11
+    size_w = 6
+    title_w = max(14, list_width - (2 + time_w + proj_w + size_w + 9))
+
+    if s.active:
+        icon = f"{C_MINT}●{RST} "
+    elif s.is_subagent:
+        icon = f"{C_PURPLE}↳{RST} "
+    elif not s.workspace_exists and s.workspace:
+        icon = f"{C_RED}!{RST} "
+    else:
+        icon = f"{C_MUTED}○{RST} "
+
+    time_txt = pad_right(fmt_time(s.modified_ts, now_dt), time_w)
+    time_col = f"{C_MUTED}{time_txt}{RST}"
+
+    proj_raw = truncate_width(s.project_label, proj_w)
+    proj_padded = pad_right(proj_raw, proj_w)
+    proj_color = C_CYAN if s.workspace_exists else C_RED
+    proj_col = f"{proj_color}{proj_padded}{RST}"
+
+    pin_mark = "★ " if s.custom_title else ""
+    title_raw = truncate_width(f"{pin_mark}{s.title}", title_w)
+    title_padded = pad_right(title_raw, title_w)
+    if s.active:
+        title_color = f"{BOLD}{C_TEXT}"
+    elif s.custom_title:
+        title_color = C_BLUE
+    elif s.is_subagent:
+        title_color = C_MUTED
+    else:
+        title_color = C_TEXT
+    title_col = f"{title_color}{title_padded}{RST}"
+
+    sz_bytes = s.total_size_bytes if not s.is_subagent else s.size_bytes
+    sz_raw = fmt_size(sz_bytes).rjust(size_w)
+    sz_color = C_GOLD if sz_bytes >= 15 * 1024 * 1024 else C_MUTED
+    sz_col = f"{sz_color}{sz_raw}{RST}"
+
+    div = f" {C_TRACK}│{RST} "
+    display = f"{icon}{time_col}{div}{proj_col}{div}{title_col}{div}{sz_col}"
+
+    search_blob = sanitize_single_line(f"{s.conv_id} {s.workspace} {s.title} {s.raw_auto_title} {s.preview[:180]}")
+    ws_clean = sanitize_single_line(s.workspace)
+    return f"{s.conv_id}\t{ws_clean}\t{display}\t{search_blob}"
+
+
+def highlight_fts_markers(text: str) -> str:
+    return text.replace("⟪", f"{BOLD}{C_GOLD}").replace("⟫", f"{RST}{C_TEXT}")
+
+
+def render_preview(conv_id: str, state_path: str | None = None, data_dir: Path = AGY_DATA_DIR) -> str:
+    state = load_ui_state(state_path) if state_path else {}
+    if not conv_id:
+        if state.get("input_mode") == "fts" and state.get("fts_query"):
+            return f"\n  {C_GOLD}未在历史聊天正文中搜到「{state['fts_query']}」。{RST}\n  {C_MUTED}按 Esc 可退出全文搜索模式。{RST}\n"
+        return f"\n  {C_MUTED}当前筛选条件下暂无会话。{RST}\n  {C_CYAN}提示: 按 Ctrl-P 切换「全部目录」，或按 Ctrl-A 显示含子会话。{RST}\n"
+
+    sessions = read_sessions_cached(state.get("cache_path"))
+    target = next((s for s in sessions if s.conv_id == conv_id), None)
+    if target is None:
+        return f"\n  {C_RED}未找到会话: {conv_id}{RST}\n"
+
+    preview_w = int(os.environ.get("FZF_PREVIEW_COLUMNS") or 64)
+    wrap_w = max(28, preview_w - 4)
+
+    lines: list[str] = []
+    if target.active:
+        status_badge = f"{BOLD}{C_MINT}● 运行中 ({target.active_badge_detail}){RST}"
+    else:
+        status_badge = f"{C_MUTED}○ 空闲{RST}"
+    if target.is_subagent:
+        status_badge += f"  {C_PURPLE}[子Agent · 深度 {target.nesting_depth}]{RST}"
+    if target.custom_title:
+        status_badge += f"  {C_BLUE}[自定义标题]{RST}"
+
+    lines.append(f"{BOLD}{C_BLUE}{truncate_width(target.title, wrap_w)}{RST}")
+    if target.raw_auto_title and target.raw_auto_title != target.title:
+        lines.append(f"{C_MUTED}原名  : {truncate_width(target.raw_auto_title, wrap_w - 8)}{RST}")
+    lines.append(f"{C_TRACK}{'─' * min(wrap_w, 60)}{RST}")
+    lines.append(f"{C_MUTED}状态  :{RST} {status_badge}")
+    lines.append(f"{C_MUTED}ID    :{RST} {C_TEXT}{target.conv_id}{RST}")
+
+    ws_display = target.workspace or "(未记录目录)"
+    ws_status = f"{C_MINT}✓{RST}" if (target.workspace and target.workspace_exists) else (f"{C_RED}✕ 目录不存在{RST}" if target.workspace else f"{C_GOLD}?{RST}")
+    lines.append(f"{C_MUTED}目录  :{RST} {C_CYAN}{ws_display}{RST} {ws_status}")
+    lines.append(f"{C_MUTED}更新  :{RST} {C_TEXT}{fmt_full_time(target.modified_ts)}{RST}  {C_MUTED}步数:{RST} {target.step_count}")
+
+    # Transparent 3-part disk breakdown
+    parts_txt = [
+        f"对话库 {fmt_size(target.db_bytes)}",
+        f"草稿 {fmt_size(target.scratch_bytes)}",
+        f"日志/媒体 {fmt_size(target.media_log_bytes)}",
+    ]
+    if target.backup_bytes > 0:
+        parts_txt.append(f"{C_RED}备份残留 {fmt_size(target.backup_bytes)}{C_MUTED}")
+    lines.append(f"{C_MUTED}体积  :{RST} {C_GOLD}{fmt_size(target.size_bytes)}{RST} {C_MUTED}({' · '.join(parts_txt)}){RST}")
+    if target.children_ids:
+        lines.append(
+            f"{C_MUTED}子会话:{RST} {C_PURPLE}{len(target.children_ids)} 个{RST} "
+            f"{C_MUTED}(占 {fmt_size(target.children_size_bytes)}，本组总计 {C_GOLD}{fmt_size(target.total_size_bytes)}{C_MUTED}){RST}"
+        )
+    if target.slim_reclaimable_bytes >= 64 * 1024 and not target.active:
+        lines.append(f"{C_MUTED}可瘦身:{RST} {C_MINT}约 {fmt_size(target.slim_reclaimable_bytes)} 临时草稿/备份可无损清理 (按 Ctrl-K){RST}")
+
+    # Show highlighted FTS matches at the top if in full-text search mode!
+    fts_q = str(state.get("fts_query") or "").strip() if state.get("input_mode") == "fts" else ""
+    if fts_q:
+        matched_snips = search_fts_snippets(fts_q, [target.conv_id, *target.children_ids], data_dir=data_dir)
+        if matched_snips:
+            lines.append("")
+            lines.append(f"{BOLD}{C_GOLD}🔎 正文命中「{fts_q}」{RST}")
+            for ms in matched_snips[:4]:
+                for wl in wrap_by_width(ms, wrap_w - 2)[:3]:
+                    lines.append(f"  {C_TEXT}{highlight_fts_markers(wl)}{RST}")
+
+    if target.preview:
+        lines.append("")
+        lines.append(f"{BOLD}{C_CYAN}▸ 首句记录{RST}")
+        for wl in wrap_by_width(target.preview[:320], wrap_w)[:5]:
+            lines.append(f"  {C_TEXT}{wl}{RST}")
+
+    turns = read_transcript_turns(target.conv_id, data_dir=data_dir, max_turns=4)
+    if turns:
+        lines.append("")
+        lines.append(f"{BOLD}{C_PURPLE}▸ 最近对话片段{RST}")
+        for role, snippet in turns:
+            rc = C_CYAN if role == "你" else C_MINT
+            short_snip = truncate_width(snippet, wrap_w * 2)
+            wrapped = wrap_by_width(short_snip, wrap_w - 4)[:2]
+            if wrapped:
+                lines.append(f"  {BOLD}{rc}{role}:{RST} {C_TEXT}{wrapped[0]}{RST}")
+                for cont in wrapped[1:]:
+                    lines.append(f"      {C_MUTED}{cont}{RST}")
+
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Safe slimming & deletion core
+# ---------------------------------------------------------------------------
+
+def resolve_ids_by_prefix(prefixes: list[str], sessions: list[Session]) -> tuple[list[Session], list[str]]:
+    matched: list[Session] = []
+    seen: set[str] = set()
+    errors: list[str] = []
+    for raw in prefixes:
+        q = raw.strip()
+        if not q:
+            continue
+        exact = [s for s in sessions if s.conv_id == q]
+        cands = exact if exact else [s for s in sessions if s.conv_id.startswith(q)]
+        if not cands:
+            errors.append(f"未找到匹配 ID: {q}")
+        elif len(cands) > 1:
+            errors.append(f"前缀 '{q}' 匹配到 {len(cands)} 个会话，请多输几位")
+        else:
+            s = cands[0]
+            if s.conv_id not in seen:
+                matched.append(s)
+                seen.add(s.conv_id)
+    return matched, errors
+
+
+def clean_scratch_and_backups(conv_ids: list[str], data_dir: Path = AGY_DATA_DIR) -> None:
+    """Safely wipe brain/<id>/scratch/*, compact .db, and delete precompact backups."""
+    brain_root = (data_dir / "brain").resolve()
+    pre_dir = (data_dir / "conversations_precompact").resolve()
+
+    for cid in conv_ids:
+        if not cid or "/" in cid or ".." in cid:
+            continue
+        scratch_dir = (data_dir / "brain" / cid / "scratch").resolve()
+        try:
+            scratch_dir.relative_to(brain_root)
+        except ValueError:
+            continue
+        if scratch_dir.is_dir() and not scratch_dir.is_symlink():
+            shutil.rmtree(scratch_dir, ignore_errors=True)
+
+    # Compact idle DBs and immediately purge precompact backups so zero backup bloat remains
+    if conv_ids:
+        subprocess.run(
+            [AGY_BIN, "conversations", "compact", "-y", *conv_ids],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        subprocess.run(
+            [AGY_BIN, "conversations", "compact", "--delete-backups", "-y", *conv_ids],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+
+    if pre_dir.is_dir():
+        for cid in conv_ids:
+            for suffix in (".db", ".db-wal", ".db-shm"):
+                bp = pre_dir / f"{cid}{suffix}"
+                if bp.is_file():
+                    try:
+                        bp.unlink()
+                    except OSError:
+                        pass
+
+
+def prompt_tty(question: str, default_yes: bool = False) -> bool:
+    hint = "[Y/n]" if default_yes else "[y/N]"
+    try:
+        ans = input(f"{question} {hint} ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    if not ans:
+        return default_yes
+    return ans in ("y", "yes")
+
+
+# ---------------------------------------------------------------------------
+# Action execution (resume / new / cd-only)
+# ---------------------------------------------------------------------------
+
+def perform_switch(
+    target: Session,
+    *,
+    mode: str = "resume",
+    action_file: str | None = None,
+    dry_run: bool = False,
+    skip_active_prompt: bool = False,
+) -> int:
+    target_dir = target.workspace if target.workspace_exists else ""
+    if not target_dir and target.workspace:
+        print(f"{C_GOLD}⚠ 原工作目录已不存在: {target.workspace}{RST}", file=sys.stderr)
+        print(f"{C_MUTED}  将保持在当前目录执行。{RST}", file=sys.stderr)
+
+    if mode == "resume" and target.active and not dry_run and not skip_active_prompt:
+        print(f"{C_GOLD}⚠ 会话 [{target.short_id}] {target.title} 已在 {target.active_badge_detail} 运行。{RST}")
+        if not prompt_tty("仍要强行恢复该会话吗？", default_yes=False):
+            return 0
+
+    if dry_run:
+        print(f"mode={mode}")
+        print(f"cwd={target_dir or os.getcwd()}")
+        print(f"conversation_id={target.conv_id}")
+        print(f"title={target.title}")
+        return 0
+
+    if action_file:
+        Path(action_file).write_text(f"{mode}\n{target_dir}\n{target.conv_id}\n", encoding="utf-8")
+        return 0
+
+    if target_dir:
+        os.chdir(target_dir)
+
+    if mode == "cd":
+        print(f"{C_MINT}目录: {target_dir or os.getcwd()}{RST}")
+        return 0
+
+    if mode == "new":
+        print(f"{C_MINT}▸ 在项目目录开启新会话:{RST} {BOLD}{C_CYAN}{target.workspace or os.getcwd()}{RST}")
+        os.execvp(AGY_BIN, [AGY_BIN])
+        return 0
+
+    print(
+        f"{C_CYAN}▸ 恢复会话:{RST} {BOLD}{C_TEXT}{target.title}{RST}  "
+        f"{C_MUTED}({target.project_label} · {target.short_id}){RST}"
+    )
+    os.execvp(AGY_BIN, [AGY_BIN, "-r", target.conv_id])
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Interactive fzf UI & in-place state machine (zero screen-switch)
+# ---------------------------------------------------------------------------
+
+def load_ui_state(state_path: str | None) -> dict[str, Any]:
+    if not state_path:
+        return {}
+    try:
+        data = json.loads(Path(state_path).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_ui_state(state_path: str, state: dict[str, Any]) -> None:
+    tmp = f"{state_path}.{os.getpid()}.tmp"
+    Path(tmp).write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, state_path)
+
+
+def default_header_lines(term_w: int | None = None) -> str:
+    w = term_w or shutil.get_terminal_size((110, 30)).columns
+    if w >= 94:
+        l1 = (
+            f"{C_MINT}Enter{RST} 续聊(自动cd)  "
+            f"{C_MINT}Ctrl-N{RST} 同目录新会话  "
+            f"{C_CYAN}Ctrl-O{RST} 仅进目录  "
+            f"{C_BLUE}Ctrl-E{RST} 重命名"
+        )
+        l2 = (
+            f"{C_GOLD}Tab{RST} 多选  "
+            f"{C_RED}Ctrl-D{RST} 双击删除  "
+            f"{C_PURPLE}Ctrl-K{RST} 双击瘦身  "
+            f"{C_CYAN}Ctrl-S{RST} 时间/体积  "
+            f"{C_GOLD}Ctrl-F{RST} 搜聊天正文  "
+            f"{C_MUTED}Ctrl-P/A{RST} 目录/子会话"
+        )
+    else:
+        l1 = f"{C_MINT}Enter{RST}续聊  {C_MINT}^N{RST}新开  {C_CYAN}^O{RST}进目录  {C_BLUE}^E{RST}改名"
+        l2 = f"{C_GOLD}Tab{RST}多选  {C_RED}^D{RST}删除  {C_PURPLE}^K{RST}瘦身  {C_CYAN}^S{RST}排序  {C_GOLD}^F{RST}搜正文  {C_MUTED}^P/^A{RST}过滤"
+    return f"{l1}\n{l2}"
+
+
+def ui_header_text(state: dict[str, Any]) -> str:
+    banner = str(state.get("banner") or "").strip()
+    base = default_header_lines(state.get("term_w"))
+    if banner:
+        return f"{banner}\n{base}"
+    return base
+
+
+def ui_border_label(state: dict[str, Any]) -> str:
+    lbl = str(state.get("label") or "").strip()
+    return f" {lbl} " if lbl else DEFAULT_BORDER_LABEL
+
+
+def ui_prompt_text(state: dict[str, Any]) -> str:
+    imode = state.get("input_mode", "normal")
+    if imode == "rename":
+        return "✏️ 新标题 (Enter保存 · Esc取消) ❯ "
+    tags: list[str] = []
+    if imode == "fts":
+        tags.append("🔎全文搜正文")
+    if state.get("here"):
+        tags.append("当前目录")
+    if state.get("sort") == "size":
+        tags.append("按体积")
+    if state.get("all"):
+        tags.append("含子会话")
+    if tags:
+        return f"agys [{'·'.join(tags)}] ❯ "
+    return "agys [全部] ❯ "
+
+
+def emit_fzf_rows(state_path: str) -> int:
+    state = load_ui_state(state_path)
+    sessions = read_sessions_cached(state.get("cache_path"))
+
+    fts_ids: set[str] | None = None
+    if state.get("input_mode") == "fts":
+        q = str(state.get("fts_query") or "").strip()
+        if q:
+            fts_ids = search_fts_ids(q)
+
+    filtered = filter_and_sort_sessions(
+        sessions,
+        show_all=bool(state.get("all", False)),
+        here_only=bool(state.get("here", False)),
+        cwd=str(state.get("cwd") or os.getcwd()),
+        sort_by=str(state.get("sort") or "time"),
+        fts_ids=fts_ids,
+    )
+    term_w = int(state.get("term_w") or shutil.get_terminal_size((120, 30)).columns)
+    list_w = max(48, int(term_w * 0.54) - 4)
+    now_dt = dt.datetime.now().astimezone()
+    for s in filtered:
+        print(format_fzf_row(s, list_w, now_dt))
+    return 0
+
+
+def rebuild_state_cache(state: dict[str, Any]) -> list[Session]:
+    sessions = load_sessions()
+    cpath = state.get("cache_path")
+    if cpath:
+        try:
+            write_sessions_cache(cpath, sessions)
+        except OSError:
+            pass
+    return sessions
+
+
+def _ui_sync_actions(
+    state_path: str,
+    *,
+    reload_list: bool = False,
+    clear_multi: bool = False,
+    extra_before: list[str] | None = None,
+    extra_after: list[str] | None = None,
+) -> str:
+    self_q = shlex.quote(SELF_BIN)
+    state_q = shlex.quote(state_path)
+    acts: list[str] = list(extra_before or [])
+    if clear_multi:
+        acts.append("clear-multi")
+    if reload_list:
+        acts.append(f"reload({self_q} _rows {state_q})")
+    acts.append(f"transform-prompt({self_q} _prompt {state_q})")
+    acts.append(f"transform-header({self_q} _header {state_q})")
+    acts.append(f"transform-border-label({self_q} _label {state_q})")
+    if extra_after:
+        acts.extend(extra_after)
+    return "+".join(acts)
+
+
+def handle_toggle_flag(state_path: str, key: str) -> int:
+    state = load_ui_state(state_path)
+    if state.get("input_mode") == "rename":
+        return 0
+    state[key] = not bool(state.get(key, False))
+    state["pending"] = None
+    state["banner"] = ""
+    state["label"] = ""
+    save_ui_state(state_path, state)
+    return 0
+
+
+def handle_cycle_sort(state_path: str) -> int:
+    state = load_ui_state(state_path)
+    if state.get("input_mode") == "rename":
+        return 0
+    new_sort = "size" if state.get("sort") != "size" else "time"
+    state["sort"] = new_sort
+    state["pending"] = None
+    state["label"] = ""
+    desc = "按占用体积从大到小" if new_sort == "size" else "按最近活跃时间"
+    state["banner"] = f"{C_CYAN}⇅ 排序已切换：{desc}{RST}"
+    save_ui_state(state_path, state)
+    return 0
+
+
+def handle_inline_fts_toggle(state_path: str) -> int:
+    state = load_ui_state(state_path)
+    if state.get("input_mode") == "rename":
+        return 0
+    if state.get("input_mode") == "fts":
+        state["input_mode"] = "normal"
+        state["fts_query"] = ""
+        state["pending"] = None
+        state["banner"] = f"{C_MUTED}○ 已返回普通模糊筛选模式{RST}"
+        state["label"] = ""
+        save_ui_state(state_path, state)
+        sys.stdout.write(
+            _ui_sync_actions(
+                state_path,
+                reload_list=True,
+                extra_before=["unbind(change)", "clear-query", "enable-search"],
+            )
+        )
+        return 0
+
+    state["input_mode"] = "fts"
+    state["fts_query"] = ""
+    state["pending"] = None
+    state["banner"] = f"{INFO_BG} 🔎 全文搜索模式 {RST} {C_CYAN}直接打字秒搜所有会话的聊天正文（右侧高亮命中原话 · Esc 退出全文模式）{RST}"
+    state["label"] = "🔎 全文搜索聊天正文 · Esc 返回"
+    save_ui_state(state_path, state)
+    sys.stdout.write(
+        _ui_sync_actions(
+            state_path,
+            reload_list=True,
+            extra_before=["clear-query", "disable-search", "rebind(change)"],
+        )
+    )
+    return 0
+
+
+def handle_inline_change(state_path: str, query: str) -> int:
+    state = load_ui_state(state_path)
+    if state.get("input_mode") != "fts":
+        return 0
+    state["fts_query"] = query
+    state["pending"] = None
+    save_ui_state(state_path, state)
+    self_q = shlex.quote(SELF_BIN)
+    state_q = shlex.quote(state_path)
+    sys.stdout.write(f"reload({self_q} _rows {state_q})")
+    return 0
+
+
+def handle_inline_rename_start(state_path: str, conv_id: str) -> int:
+    state = load_ui_state(state_path)
+    cid = conv_id.strip()
+    if not cid:
+        return 0
+    sessions = read_sessions_cached(state.get("cache_path"))
+    target = next((s for s in sessions if s.conv_id == cid), None)
+    if target is None:
+        return 0
+
+    state["prev_mode"] = state.get("input_mode", "normal")
+    state["input_mode"] = "rename"
+    state["rename_id"] = cid
+    state["rename_seed"] = "" if target.title == "(空会话)" else target.title
+    state["pending"] = None
+    state["banner"] = (
+        f"{INFO_BG} ✏️ 重命名会话 {RST} "
+        f"{C_TEXT}[{target.short_id}] 直接在下方输入框编辑标题（Ctrl-U 清空重输）{RST}  "
+        f"{BOLD}{C_MINT}Enter 保存{RST} {C_MUTED}│ Esc 取消{RST}"
+    )
+    state["label"] = f"✏️ 正在重命名 [{target.short_id}] · Enter 保存 · Esc 取消"
+    save_ui_state(state_path, state)
+
+    self_q = shlex.quote(SELF_BIN)
+    state_q = shlex.quote(state_path)
+    sys.stdout.write(
+        _ui_sync_actions(
+            state_path,
+            extra_before=["unbind(change)", "disable-search"],
+            extra_after=[f"transform-query({self_q} _seed_query {state_q})"],
+        )
+    )
+    return 0
+
+
+def handle_inline_enter(state_path: str, conv_id: str, query: str) -> int:
+    state = load_ui_state(state_path)
+
+    # 1. Saving new title in rename mode!
+    if state.get("input_mode") == "rename":
+        rid = str(state.get("rename_id") or conv_id or "").strip()
+        new_t = sanitize_single_line(query)
+        prev_mode = str(state.get("prev_mode") or "normal")
+        state["input_mode"] = "normal" if prev_mode == "rename" else prev_mode
+        state["rename_id"] = ""
+        state["rename_seed"] = ""
+        state["pending"] = None
+        state["label"] = ""
+
+        if rid and new_t:
+            save_session_title(rid, new_t)
+            rebuild_state_cache(state)
+            state["banner"] = f"{OK_BG} ✓ 已重命名 {RST} {C_MINT}{truncate_width(new_t, 44)}{RST}"
+        else:
+            state["banner"] = f"{C_MUTED}○ 标题未修改{RST}"
+
+        before = ["clear-query"]
+        if state["input_mode"] == "fts":
+            state["fts_query"] = ""
+            before.extend(["disable-search", "rebind(change)"])
+        else:
+            before.append("enable-search")
+        save_ui_state(state_path, state)
+        sys.stdout.write(_ui_sync_actions(state_path, reload_list=True, extra_before=before))
+        return 0
+
+    # 2. Normal / FTS session resume!
+    cid = conv_id.strip()
+    if not cid:
+        state["banner"] = f"{C_GOLD}⚠ 当前没有选中的会话{RST}"
+        save_ui_state(state_path, state)
+        sys.stdout.write(_ui_sync_actions(state_path))
+        return 0
+
+    sessions = read_sessions_cached(state.get("cache_path"))
+    target = next((s for s in sessions if s.conv_id == cid), None)
+    if target is None:
+        return 0
+
+    pending = state.get("pending") if isinstance(state.get("pending"), dict) else None
+    if target.active and not (pending and pending.get("op") == "open_active" and pending.get("id") == cid):
+        state["pending"] = {"op": "open_active", "id": cid}
+        state["banner"] = (
+            f"{WARN_BG} ⚠ 该会话正在运行 {RST} "
+            f"{C_GOLD}已在 {target.active_badge_detail} 打开，建议直接切去该标签页；"
+            f"强行双开请再按 Enter{RST} {C_MUTED}│ Esc 取消{RST}"
+        )
+        state["label"] = f"⚠ 会话已在 {target.active_badge_detail} 运行 · 再按 Enter 强行打开"
+        save_ui_state(state_path, state)
+        sys.stdout.write(_ui_sync_actions(state_path))
+        return 0
+
+    state["exit_action"] = {"mode": "resume", "id": cid, "force": True}
+    save_ui_state(state_path, state)
+    sys.stdout.write("accept")
+    return 0
+
+
+def handle_inline_pick(state_path: str, mode: str, conv_id: str) -> int:
+    state = load_ui_state(state_path)
+    if state.get("input_mode") == "rename":
+        return 0
+    cid = conv_id.strip()
+    if not cid:
+        return 0
+    state["exit_action"] = {"mode": mode, "id": cid, "force": True}
+    save_ui_state(state_path, state)
+    sys.stdout.write("accept")
+    return 0
+
+
+def handle_inline_delete(state_path: str, raw_ids: list[str]) -> int:
+    state = load_ui_state(state_path)
+    if state.get("input_mode") == "rename":
+        return 0
+
+    clean_ids = [x.strip() for x in raw_ids if x and x.strip()]
+    if not clean_ids:
+        state["pending"] = None
+        state["banner"] = f"{C_MUTED}○ 当前没有可删除的会话{RST}"
+        state["label"] = ""
+        save_ui_state(state_path, state)
+        sys.stdout.write(_ui_sync_actions(state_path))
+        return 0
+
+    sessions = rebuild_state_cache(state)
+    targets, _ = resolve_ids_by_prefix(clean_ids, sessions)
+    if not targets:
+        state["pending"] = None
+        state["banner"] = f"{C_RED}✕ 未找到所选会话，已刷新列表{RST}"
+        state["label"] = ""
+        save_ui_state(state_path, state)
+        sys.stdout.write(_ui_sync_actions(state_path, reload_list=True))
+        return 0
+
+    active_targets = [s for s in targets if s.active]
+    idle_targets = [s for s in targets if not s.active]
+    if not idle_targets:
+        s0 = active_targets[0]
+        state["pending"] = None
+        state["banner"] = (
+            f"{WARN_BG} ⚠ 运行中不可删 {RST} "
+            f"{C_GOLD}[{s0.short_id}] 正在 {s0.active_badge_detail} 运行，请先退出对应终端{RST}"
+        )
+        state["label"] = "⚠ 运行中会话受保护"
+        save_ui_state(state_path, state)
+        sys.stdout.write(_ui_sync_actions(state_path))
+        return 0
+
+    by_id = {s.conv_id: s for s in sessions}
+    final_ids: list[str] = [s.conv_id for s in idle_targets]
+    seen_ids = set(final_ids)
+    extra_children: list[Session] = []
+    for s in idle_targets:
+        for cid in s.children_ids:
+            if cid not in seen_ids:
+                child = by_id.get(cid)
+                if child and not child.active:
+                    extra_children.append(child)
+                    final_ids.append(cid)
+                    seen_ids.add(cid)
+
+    sig = sorted(s.conv_id for s in idle_targets)
+    total_bytes = sum(s.size_bytes for s in idle_targets) + sum(c.size_bytes for c in extra_children)
+    pending = state.get("pending") if isinstance(state.get("pending"), dict) else None
+
+    if pending and pending.get("op") == "delete" and pending.get("sig") == sig:
+        proc = subprocess.run(
+            [AGY_BIN, "conversations", "clean", "-y", *final_ids],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        # Also remove any custom title or leftover precompact backups for deleted IDs
+        for cid in final_ids:
+            save_session_title(cid, "")
+        clean_scratch_and_backups([], AGY_DATA_DIR)
+        rebuild_state_cache(state)
+
+        state["pending"] = None
+        state["label"] = ""
+        if proc.returncode == 0:
+            sub_note = f"（含 {len(extra_children)} 子会话）" if extra_children else ""
+            state["banner"] = (
+                f"{OK_BG} ✓ 已删除 {RST} "
+                f"{C_MINT}{len(idle_targets)} 个会话{sub_note}，释放 {fmt_size(total_bytes)}{RST}"
+            )
+            save_ui_state(state_path, state)
+            sys.stdout.write(_ui_sync_actions(state_path, reload_list=True, clear_multi=True))
+        else:
+            err_msg = sanitize_single_line(proc.stderr or proc.stdout or f"exit {proc.returncode}")
+            state["banner"] = f"{ALERT_BG} ✕ 删除失败 {RST} {C_RED}{truncate_width(err_msg, 60)}{RST}"
+            save_ui_state(state_path, state)
+            sys.stdout.write(_ui_sync_actions(state_path, reload_list=True))
+        return 0
+
+    desc = f"[{idle_targets[0].short_id}] {truncate_width(idle_targets[0].title, 24)}" if len(idle_targets) == 1 else f"{len(idle_targets)} 个会话"
+    sub_note = f" + {len(extra_children)} 子会话" if extra_children else ""
+    skip_note = f"（跳过 {len(active_targets)} 运行中）" if active_targets else ""
+
+    state["pending"] = {"op": "delete", "sig": sig}
+    state["banner"] = (
+        f"{ALERT_BG} ⚠ 待确认删除 {RST} "
+        f"{C_TEXT}{desc}{sub_note} · {C_GOLD}{fmt_size(total_bytes)}{RST}{C_MUTED}{skip_note}{RST}  "
+        f"{BOLD}{C_RED}再按 Ctrl-D 永久删除{RST} {C_MUTED}│ Esc 取消{RST}"
+    )
+    state["label"] = "⚠ 再按一次 Ctrl-D 确认删除 · Esc 取消"
+    save_ui_state(state_path, state)
+    sys.stdout.write(_ui_sync_actions(state_path))
+    return 0
+
+
+def handle_inline_slim(state_path: str, raw_ids: list[str]) -> int:
+    """Lossless slimming: clean brain/<id>/scratch/* + compact DB + delete precompact backups."""
+    state = load_ui_state(state_path)
+    if state.get("input_mode") == "rename":
+        return 0
+
+    clean_ids = [x.strip() for x in raw_ids if x and x.strip()]
+    if not clean_ids:
+        return 0
+
+    sessions = rebuild_state_cache(state)
+    targets, _ = resolve_ids_by_prefix(clean_ids, sessions)
+    idle_targets = [s for s in targets if not s.active]
+    if not idle_targets:
+        state["pending"] = None
+        state["banner"] = f"{WARN_BG} ⚠ 无法瘦身 {RST} {C_GOLD}所选会话正在运行中，请先退出对应终端{RST}"
+        state["label"] = ""
+        save_ui_state(state_path, state)
+        sys.stdout.write(_ui_sync_actions(state_path))
+        return 0
+
+    by_id = {s.conv_id: s for s in sessions}
+    all_target_ids: list[str] = [s.conv_id for s in idle_targets]
+    seen = set(all_target_ids)
+    for s in idle_targets:
+        for cid in s.children_ids:
+            if cid not in seen and cid in by_id and not by_id[cid].active:
+                all_target_ids.append(cid)
+                seen.add(cid)
+
+    sig = sorted(s.conv_id for s in idle_targets)
+    before_bytes = sum(by_id[cid].size_bytes for cid in all_target_ids if cid in by_id)
+    est_scratch_bak = sum((by_id[cid].scratch_bytes + by_id[cid].backup_bytes) for cid in all_target_ids if cid in by_id)
+    pending = state.get("pending") if isinstance(state.get("pending"), dict) else None
+
+    if pending and pending.get("op") == "slim" and pending.get("sig") == sig:
+        clean_scratch_and_backups(all_target_ids, AGY_DATA_DIR)
+        after_list = rebuild_state_cache(state)
+        after_map = {s.conv_id: s for s in after_list}
+        after_bytes = sum(after_map[cid].size_bytes for cid in all_target_ids if cid in after_map)
+        saved = max(0, before_bytes - after_bytes)
+
+        state["pending"] = None
+        state["label"] = ""
+        if saved >= 1024:
+            state["banner"] = (
+                f"{OK_BG} ✓ 瘦身完成 {RST} "
+                f"{C_MINT}{fmt_size(before_bytes)} → {fmt_size(after_bytes)}（净省 {fmt_size(saved)}，聊天记录完好）{RST}"
+            )
+        else:
+            state["banner"] = (
+                f"{C_MUTED}✓ 已检查并压实数据库（当前无额外 scratch 草稿或备份残留可清理）{RST}"
+            )
+        save_ui_state(state_path, state)
+        sys.stdout.write(_ui_sync_actions(state_path, reload_list=True, clear_multi=True))
+        return 0
+
+    desc = f"[{idle_targets[0].short_id}] {truncate_width(idle_targets[0].title, 22)}" if len(idle_targets) == 1 else f"{len(idle_targets)} 个会话"
+    est_txt = f"可清草稿/备份 {fmt_size(est_scratch_bak)} + 压实库" if est_scratch_bak > 0 else "无临时草稿，仅尝试压实数据库"
+    state["pending"] = {"op": "slim", "sig": sig}
+    state["banner"] = (
+        f"{WARN_BG} ▸ 待确认瘦身 {RST} "
+        f"{C_TEXT}{desc} ({est_txt}，保留完整对话){RST}  "
+        f"{BOLD}{C_PURPLE}再按 Ctrl-K 执行{RST} {C_MUTED}│ Esc 取消{RST}"
+    )
+    state["label"] = "▸ 再按一次 Ctrl-K 无损瘦身 · Esc 取消"
+    save_ui_state(state_path, state)
+    sys.stdout.write(_ui_sync_actions(state_path))
+    return 0
+
+
+def handle_inline_esc(state_path: str) -> int:
+    state = load_ui_state(state_path)
+
+    # 1. Cancel pending confirmation first
+    pending = state.get("pending")
+    if pending:
+        op_map = {"delete": "删除", "slim": "瘦身", "open_active": "强行打开"}
+        op_name = op_map.get(str(pending.get("op")), "操作") if isinstance(pending, dict) else "操作"
+        state["pending"] = None
+        state["label"] = ""
+        state["banner"] = f"{C_MUTED}○ 已取消{op_name}{RST}"
+        save_ui_state(state_path, state)
+        sys.stdout.write(_ui_sync_actions(state_path))
+        return 0
+
+    # 2. Cancel rename mode
+    if state.get("input_mode") == "rename":
+        prev = str(state.get("prev_mode") or "normal")
+        state["input_mode"] = "normal" if prev == "rename" else prev
+        state["rename_id"] = ""
+        state["rename_seed"] = ""
+        state["label"] = ""
+        state["banner"] = f"{C_MUTED}○ 已取消重命名{RST}"
+        before = ["clear-query"]
+        if state["input_mode"] == "fts":
+            state["fts_query"] = ""
+            before.extend(["disable-search", "rebind(change)"])
+        else:
+            before.append("enable-search")
+        save_ui_state(state_path, state)
+        sys.stdout.write(_ui_sync_actions(state_path, reload_list=True, extra_before=before))
+        return 0
+
+    # 3. Exit FTS full-text mode back to normal mode
+    if state.get("input_mode") == "fts":
+        state["input_mode"] = "normal"
+        state["fts_query"] = ""
+        state["label"] = ""
+        state["banner"] = f"{C_MUTED}○ 已退出全文搜索模式{RST}"
+        save_ui_state(state_path, state)
+        sys.stdout.write(
+            _ui_sync_actions(
+                state_path,
+                reload_list=True,
+                extra_before=["unbind(change)", "clear-query", "enable-search"],
+            )
+        )
+        return 0
+
+    sys.stdout.write("abort")
+    return 0
+
+
+def launch_fzf(
+    *,
+    show_all: bool = False,
+    here_only: bool = False,
+    sort_by: str = "time",
+    fts_mode: bool = False,
+    initial_query: str = "",
+    action_file: str | None = None,
+    dry_run: bool = False,
+) -> int:
+    if not shutil.which("fzf") and not os.path.isfile(FZF_BIN):
+        print(f"{C_RED}未找到 fzf，请先安装 fzf 或使用 `agys ls` / `agys go <关键词>`。{RST}", file=sys.stderr)
+        return 1
+
+    sessions = load_sessions()
+    if not sessions:
+        print(f"{C_GOLD}还没有任何已保存的 agy 会话。{RST}")
+        return 0
+
+    cwd = os.getcwd()
+    term_w = shutil.get_terminal_size((120, 30)).columns
+
+    fd_s, state_path = tempfile.mkstemp(prefix="agys-state-", suffix=".json")
+    os.close(fd_s)
+    fd_c, cache_path = tempfile.mkstemp(prefix="agys-cache-", suffix=".json")
+    os.close(fd_c)
+
+    write_sessions_cache(cache_path, sessions)
+
+    init_banner = (
+        f"{INFO_BG} 🔎 全文搜索模式 {RST} {C_CYAN}正在搜索聊天正文（右侧高亮命中原话 · Esc 退出全文模式）{RST}"
+        if fts_mode
+        else ""
+    )
+    init_label = "🔎 全文搜索聊天正文 · Esc 返回" if fts_mode else ""
+
+    state: dict[str, Any] = {
+        "all": show_all,
+        "here": here_only,
+        "sort": sort_by,
+        "cwd": cwd,
+        "term_w": term_w,
+        "cache_path": cache_path,
+        "input_mode": "fts" if fts_mode else "normal",
+        "fts_query": initial_query if fts_mode else "",
+        "pending": None,
+        "banner": init_banner,
+        "label": init_label,
+        "exit_action": None,
+    }
+    save_ui_state(state_path, state)
+
+    try:
+        fts_ids = search_fts_ids(initial_query) if (fts_mode and initial_query) else None
+        filtered = filter_and_sort_sessions(
+            sessions,
+            show_all=show_all,
+            here_only=here_only,
+            cwd=cwd,
+            sort_by=sort_by,
+            fts_ids=fts_ids,
+        )
+        list_w = max(48, int(term_w * 0.54) - 4)
+        now_dt = dt.datetime.now().astimezone()
+        initial_input = "\n".join(format_fzf_row(s, list_w, now_dt) for s in filtered)
+
+        self_q = shlex.quote(SELF_BIN)
+        state_q = shlex.quote(state_path)
+        reload_cmd = f"{self_q} _rows {state_q}"
+        prompt_cmd = f"{self_q} _prompt {state_q}"
+        header_cmd = f"{self_q} _header {state_q}"
+        label_cmd = f"{self_q} _label {state_q}"
+
+        fzf_cmd = [
+            FZF_BIN,
+            "--ansi",
+            "--multi",
+            "--layout=reverse",
+            "--delimiter=\t",
+            "--with-nth=3",
+            "--nth=1,2,3,4",
+            "--height=92%",
+            "--border=rounded",
+            f"--border-label={ui_border_label(state)}",
+            "--border-label-pos=3",
+            "--header-first",
+            "--header-border=bottom",
+            "--info=inline-right",
+            f"--prompt={ui_prompt_text(state)}",
+            f"--header={ui_header_text(state)}",
+            "--preview-window=right,45%,border-left,wrap",
+            f"--preview={self_q} _preview {{1}} {state_q}",
+            "--color=fg:#d6dbe6,bg:-1,hl:#00c1e4,fg+:#ffffff,bg+:#252a40,hl+:#71f79f,info:#767f98,prompt:#00c1e4,pointer:#c74ded,marker:#f9dc5c,spinner:#71f79f,header:#767f98,border:#383e56,label:#7cb7ff",
+            f"--bind=enter:transform({self_q} _on_enter {state_q} {{1}} {{q}})",
+            f"--bind=ctrl-n:transform({self_q} _on_pick {state_q} new {{1}})",
+            f"--bind=ctrl-o:transform({self_q} _on_pick {state_q} cd {{1}})",
+            f"--bind=ctrl-e:transform({self_q} _on_rename {state_q} {{1}})",
+            f"--bind=ctrl-d:transform({self_q} _on_delete {state_q} {{+1}})",
+            f"--bind=ctrl-k:transform({self_q} _on_slim {state_q} {{+1}})",
+            f"--bind=ctrl-f:transform({self_q} _on_fts {state_q})",
+            f"--bind=change:transform({self_q} _on_change {state_q} {{q}})",
+            f"--bind=esc:transform({self_q} _on_esc {state_q})",
+            f"--bind=ctrl-s:execute-silent({self_q} _cycle_sort {state_q})+reload({reload_cmd})+transform-prompt({prompt_cmd})+transform-header({header_cmd})+transform-border-label({label_cmd})",
+            f"--bind=ctrl-p:execute-silent({self_q} _toggle {state_q} here)+reload({reload_cmd})+transform-prompt({prompt_cmd})+transform-header({header_cmd})+transform-border-label({label_cmd})",
+            f"--bind=ctrl-a:execute-silent({self_q} _toggle {state_q} all)+reload({reload_cmd})+transform-prompt({prompt_cmd})+transform-header({header_cmd})+transform-border-label({label_cmd})",
+            f"--bind=ctrl-r:execute-silent({self_q} _rebuild {state_q})+reload({reload_cmd})",
+        ]
+        if fts_mode:
+            fzf_cmd.append("--disabled")
+        else:
+            fzf_cmd.append("--bind=start:unbind(change)")
+        if initial_query:
+            fzf_cmd.append(f"--query={initial_query}")
+
+        proc = subprocess.run(
+            fzf_cmd,
+            input=initial_input,
+            stdout=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if proc.returncode in (1, 130):
+            return 0
+        if proc.returncode != 0:
+            return proc.returncode
+
+        final_state = load_ui_state(state_path)
+        exit_act = final_state.get("exit_action")
+        if not isinstance(exit_act, dict):
+            return 0
+
+        act_mode = str(exit_act.get("mode") or "resume")
+        conv_id = str(exit_act.get("id") or "").strip()
+        if not conv_id:
+            return 0
+
+        fresh = read_sessions_cached(cache_path)
+        target = next((s for s in fresh if s.conv_id == conv_id), None)
+        if target is None:
+            print(f"{C_RED}所选会话已不存在: {conv_id}{RST}", file=sys.stderr)
+            return 1
+
+        return perform_switch(
+            target,
+            mode=act_mode,
+            action_file=action_file,
+            dry_run=dry_run,
+            skip_active_prompt=bool(exit_act.get("force", False)),
+        )
+    finally:
+        for p in (state_path, cache_path):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# CLI subcommands
+# ---------------------------------------------------------------------------
+
+def cmd_list(show_all: bool = False, here_only: bool = False, sort_by: str = "time") -> int:
+    sessions = load_sessions()
+    filtered = filter_and_sort_sessions(
+        sessions,
+        show_all=show_all,
+        here_only=here_only,
+        cwd=os.getcwd(),
+        sort_by=sort_by,
+    )
+    total_all = sum(s.size_bytes for s in sessions)
+    total_slim = sum(s.scratch_bytes + s.backup_bytes for s in sessions if not s.active)
+    main_cnt = sum(1 for s in sessions if not s.is_subagent)
+    sub_cnt = len(sessions) - main_cnt
+
+    scope = "当前目录" if here_only else ("全部含子会话" if show_all else "主会话")
+    slim_hint = f" · 可无损瘦身 {fmt_size(total_slim)}" if total_slim >= 1024 * 1024 else ""
+    print(
+        f"{BOLD}{C_CYAN}━━ Antigravity 会话列表 ({scope}: {len(filtered)} 条"
+        f" · 共 {main_cnt} 主 / {sub_cnt} 子 · 总计 {fmt_size(total_all)}{slim_hint}) ━━{RST}"
+    )
+    if not filtered:
+        print(f"  {C_MUTED}(无匹配会话){RST}")
+        return 0
+
+    term_w = shutil.get_terminal_size((110, 30)).columns
+    now_dt = dt.datetime.now().astimezone()
+    proj_w = 18
+    title_w = max(20, term_w - (2 + 8 + 11 + proj_w + 7 + 12))
+
+    for s in filtered:
+        dot = f"{C_MINT}●{RST}" if s.active else (f"{C_PURPLE}↳{RST}" if s.is_subagent else f"{C_MUTED}○{RST}")
+        sid = f"{C_MUTED}{s.short_id}{RST}"
+        tm = f"{C_MUTED}{pad_right(fmt_time(s.modified_ts, now_dt), 11)}{RST}"
+        pj_color = C_CYAN if s.workspace_exists else C_RED
+        pj = f"{pj_color}{pad_right(truncate_width(s.project_label, proj_w), proj_w)}{RST}"
+        pin = "★ " if s.custom_title else ""
+        tt_color = C_BLUE if s.custom_title else C_TEXT
+        tt = f"{tt_color}{pad_right(truncate_width(pin + s.title, title_w), title_w)}{RST}"
+        sz = f"{C_GOLD}{fmt_size(s.total_size_bytes if not s.is_subagent else s.size_bytes).rjust(6)}{RST}"
+        print(f"{dot} {sid}  {tm}  {pj}  {tt}  {sz}")
+
+    print(f"\n{C_MUTED}提示: 敲 `agys` 进可视化面板；`agys -f <词>` 搜聊天正文；`agys go <词>` 恢复；`agys new <项目>` 新开。{RST}")
+    return 0
+
+
+def cmd_go_or_new(
+    query: str,
+    *,
+    mode: str = "resume",
+    action_file: str | None = None,
+    dry_run: bool = False,
+) -> int:
+    sessions = [s for s in load_sessions() if not s.is_subagent]
+    q = query.strip().lower()
+    if not q:
+        return launch_fzf(action_file=action_file, dry_run=dry_run)
+
+    id_matches = [s for s in sessions if s.conv_id.lower().startswith(q)]
+    if len(id_matches) == 1:
+        return perform_switch(id_matches[0], mode=mode, action_file=action_file, dry_run=dry_run)
+
+    if mode == "new":
+        # For `agys new <proj>`, deduplicate by workspace directory (pick most recent session in that workspace)
+        ws_matches: list[Session] = []
+        seen_ws: set[str] = set()
+        for s in sessions:
+            if s.workspace and (q in s.workspace.lower() or q in s.project_label.lower()):
+                if s.workspace not in seen_ws:
+                    ws_matches.append(s)
+                    seen_ws.add(s.workspace)
+        if len(ws_matches) == 1:
+            return perform_switch(ws_matches[0], mode="new", action_file=action_file, dry_run=dry_run)
+
+    matches = id_matches or [
+        s for s in sessions
+        if q in s.title.lower() or q in s.workspace.lower() or q in s.preview.lower()
+    ]
+    if len(matches) == 1:
+        return perform_switch(matches[0], mode=mode, action_file=action_file, dry_run=dry_run)
+    return launch_fzf(initial_query=query, action_file=action_file, dry_run=dry_run)
+
+
+def cmd_rename_cli(id_prefix: str, new_title: str) -> int:
+    sessions = load_sessions()
+    targets, errors = resolve_ids_by_prefix([id_prefix], sessions)
+    for err in errors:
+        print(f"{C_RED}✕ {err}{RST}")
+    if not targets:
+        return 1
+    s = targets[0]
+    save_session_title(s.conv_id, new_title)
+    print(f"{C_MINT}✓ 已将会话 [{s.short_id}] 重命名为: {BOLD}{sanitize_single_line(new_title)}{RST}")
+    return 0
+
+
+def cmd_slim_cli(id_args: list[str], assume_yes: bool = False) -> int:
+    sessions = load_sessions()
+    by_id = {s.conv_id: s for s in sessions}
+    if id_args == ["all"]:
+        idle_targets = [s for s in sessions if not s.active and not s.is_subagent]
+    else:
+        targets, errors = resolve_ids_by_prefix(id_args, sessions)
+        for err in errors:
+            print(f"{C_RED}✕ {err}{RST}")
+        idle_targets = [s for s in targets if not s.active]
+
+    if not idle_targets:
+        print(f"{C_GOLD}没有可瘦身的空闲会话。{RST}")
+        return 0
+
+    all_ids: list[str] = []
+    seen: set[str] = set()
+    for s in idle_targets:
+        if s.conv_id not in seen:
+            all_ids.append(s.conv_id)
+            seen.add(s.conv_id)
+        for cid in s.children_ids:
+            if cid not in seen and cid in by_id and not by_id[cid].active:
+                all_ids.append(cid)
+                seen.add(cid)
+
+    before_b = sum(by_id[cid].size_bytes for cid in all_ids if cid in by_id)
+    est_b = sum(by_id[cid].scratch_bytes + by_id[cid].backup_bytes for cid in all_ids if cid in by_id)
+    print(f"{BOLD}{C_CYAN}准备无损瘦身 {len(idle_targets)} 个主会话（预计清理草稿/备份 {fmt_size(est_b)}，保留全部聊天记录）{RST}")
+    if not assume_yes and not prompt_tty("确认执行？", default_yes=True):
+        return 0
+
+    clean_scratch_and_backups(all_ids, AGY_DATA_DIR)
+    after_map = {s.conv_id: s for s in load_sessions()}
+    after_b = sum(after_map[cid].size_bytes for cid in all_ids if cid in after_map)
+    print(f"{C_MINT}✓ 瘦身完成：{fmt_size(before_b)} → {fmt_size(after_b)}（净省 {fmt_size(max(0, before_b - after_b))}）{RST}")
+    return 0
+
+
+def cmd_delete_cli(id_args: list[str], assume_yes: bool = False) -> int:
+    sessions = load_sessions()
+    targets, errors = resolve_ids_by_prefix(id_args, sessions)
+    for err in errors:
+        print(f"{C_RED}✕ {err}{RST}")
+    if not targets:
+        return 1
+
+    active_t = [s for s in targets if s.active]
+    idle_t = [s for s in targets if not s.active]
+    if active_t:
+        print(f"{C_RED}⚠ 跳过 {len(active_t)} 个正在运行中的会话（请先在对应终端退出后再删除）：{RST}")
+        for s in active_t:
+            print(f"   • {s.short_id}  {s.title}  ({s.active_badge_detail})")
+    if not idle_t:
+        return 1
+
+    by_id = {s.conv_id: s for s in sessions}
+    final_ids = [s.conv_id for s in idle_t]
+    seen = set(final_ids)
+    extra_c = [by_id[cid] for s in idle_t for cid in s.children_ids if cid not in seen and cid in by_id and not by_id[cid].active]
+    final_ids.extend(c.conv_id for c in extra_c)
+
+    total_b = sum(s.size_bytes for s in idle_t) + sum(c.size_bytes for c in extra_c)
+    print(f"{BOLD}{C_RED}即将永久删除 {len(idle_t)} 个会话（+{len(extra_c)} 子会话，释放 {fmt_size(total_b)}）：{RST}")
+    for s in idle_t:
+        print(f"  {C_MUTED}{s.short_id}{RST}  {C_CYAN}{s.project_label}{RST}  {C_TEXT}{s.title}{RST}  {C_GOLD}({fmt_size(s.total_size_bytes)}){RST}")
+
+    if not assume_yes and not prompt_tty("确认永久删除？此操作不可恢复", default_yes=False):
+        print(f"{C_MUTED}已取消。{RST}")
+        return 0
+
+    proc = subprocess.run([AGY_BIN, "conversations", "clean", "-y", *final_ids], check=False)
+    for cid in final_ids:
+        save_session_title(cid, "")
+    clean_scratch_and_backups([], AGY_DATA_DIR)
+    return proc.returncode
+
+
+def cmd_clean_orphans(assume_yes: bool = False) -> int:
+    sessions = load_sessions()
+    by_id = {s.conv_id: s for s in sessions}
+    candidates: list[Session] = []
+    for s in sessions:
+        if s.active:
+            continue
+        is_orphan_sub = s.is_subagent and (not s.parent_id or s.parent_id not in by_id)
+        is_empty_main = (not s.is_subagent) and s.step_count == 0 and s.title in ("(空会话)", "")
+        if is_orphan_sub or is_empty_main:
+            candidates.append(s)
+
+    if not candidates:
+        print(f"{C_MINT}✓ 很干净，没有发现空会话或孤儿子Agent碎片。{RST}")
+        return 0
+
+    total_b = sum(s.size_bytes for s in candidates)
+    print(f"{BOLD}{C_GOLD}发现 {len(candidates)} 个空会话/孤儿碎片（共 {fmt_size(total_b)}）：{RST}")
+    for s in candidates:
+        kind = "孤儿子会话" if s.is_subagent else "空会话"
+        print(f"  {C_MUTED}{s.short_id}{RST}  [{kind}]  {C_CYAN}{s.project_label}{RST}  {C_MUTED}{fmt_time(s.modified_ts)}{RST}  {C_GOLD}({fmt_size(s.size_bytes)}){RST}")
+
+    if not assume_yes and not prompt_tty("\n确认清理以上全部条目？", default_yes=False):
+        print(f"{C_MUTED}已取消。{RST}")
+        return 0
+
+    proc = subprocess.run([AGY_BIN, "conversations", "clean", "-y", *[s.conv_id for s in candidates]], check=False)
+    if proc.returncode == 0:
+        print(f"{C_MINT}✓ 清理完成。{RST}")
+    return proc.returncode
+
+
+def print_help() -> int:
+    print(
+        f"""{BOLD}{C_CYAN}agys (agy-sess) — Antigravity 会话管理、全文检索与项目启动器{RST}
+
+{BOLD}常用用法：{RST}
+  {C_CYAN}agys{RST}                      打开可视化交互面板（搜索 / 预览 / 续聊 / 新开 / 改名 / 瘦身 / 删除）
+  {C_CYAN}agys -p{RST} / {C_CYAN}--here{RST}          打开面板并默认只看当前目录
+  {C_CYAN}agys -s{RST} / {C_CYAN}--size{RST}          打开面板并按占用体积从大到小排序
+  {C_CYAN}agys -f <关键词>{RST}          直接打开「聊天正文全文搜索」模式并高亮命中原话
+  {C_CYAN}agys ls{RST} [-p] [-s] [-a]    彩色表格列出所有会话与可瘦身空间
+  {C_CYAN}agys go <关键词/ID>{RST}       按标题/目录/ID模糊匹配，自动 cd 并恢复会话
+  {C_CYAN}agys new <项目名>{RST}         自动 cd 到匹配项目的目录并开启「全新 agy 会话」
+  {C_CYAN}agys rename <ID> <新标题>{RST} 重命名会话（与 agy /resume 同步生效）
+  {C_CYAN}agys slim <ID...|all>{RST}     无损清理临时 scratch 草稿与压缩备份（保留全部对话记录）
+  {C_CYAN}agys rm <ID...>{RST}           安全永久删除空闲会话（自动保护运行中会话）
+  {C_CYAN}agys clean-orphans{RST}        一键清理 0 步空会话和孤儿子Agent碎片
+
+{BOLD}面板内全原地快捷键（顶部双行常驻显示，零跳屏、不用背）：{RST}
+  {C_MINT}Enter{RST}    自动 cd 到项目目录并续聊（若已在别的终端打开会原地提醒防双开）
+  {C_MINT}Ctrl-N{RST}   自动 cd 到该项目的目录并开启「全新会话」
+  {C_CYAN}Ctrl-O{RST}   只 cd 进该会话的项目目录，不启动 agy
+  {C_BLUE}Ctrl-E{RST}   面板内原地修改会话标题（Enter 保存，Esc 取消）
+  {C_GOLD}Tab{RST}      勾选多条会话（配合 Ctrl-D 批量删 / Ctrl-K 批量瘦身）
+  {C_RED}Ctrl-D{RST}   原地双击永久删除（连同关联子会话一起清理干净）
+  {C_PURPLE}Ctrl-K{RST}   原地双击无损瘦身（清 scratch 临时图/脚本 + 清备份残留 + 压库）
+  {C_CYAN}Ctrl-S{RST}   一键切换「按最近时间 ⇄ 按占用体积」排序
+  {C_GOLD}Ctrl-F{RST}   一键切换「FTS5 搜聊天正文」模式（右侧预览高亮命中的原话）
+  {C_MUTED}Ctrl-P/A{RST} 切换「全部目录/当前目录」与「主会话/含子会话」"""
+    )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+
+    # Check internal callbacks first so user queries starting with `-` in `{q}` never get eaten as flags!
+    if args and args[0].startswith("_"):
+        cb = args[0]
+        rest = args[1:]
+        if cb == "_preview":
+            cid = rest[0] if len(rest) >= 1 else ""
+            sp = rest[1] if len(rest) >= 2 else None
+            sys.stdout.write(render_preview(cid, state_path=sp))
+            return 0
+        if cb == "_rows":
+            return emit_fzf_rows(rest[0]) if rest else 1
+        if cb == "_rebuild":
+            if rest:
+                st = load_ui_state(rest[0])
+                rebuild_state_cache(st)
+            return 0
+        if cb == "_toggle":
+            return handle_toggle_flag(rest[0], rest[1]) if len(rest) >= 2 else 1
+        if cb == "_cycle_sort":
+            return handle_cycle_sort(rest[0]) if rest else 1
+        if cb == "_prompt":
+            sys.stdout.write(ui_prompt_text(load_ui_state(rest[0]) if rest else {}))
+            return 0
+        if cb == "_header":
+            sys.stdout.write(ui_header_text(load_ui_state(rest[0]) if rest else {}))
+            return 0
+        if cb == "_label":
+            sys.stdout.write(ui_border_label(load_ui_state(rest[0]) if rest else {}))
+            return 0
+        if cb == "_seed_query":
+            st = load_ui_state(rest[0]) if rest else {}
+            sys.stdout.write(str(st.get("rename_seed") or ""))
+            return 0
+        if cb == "_on_enter":
+            sp = rest[0] if len(rest) >= 1 else ""
+            cid = rest[1] if len(rest) >= 2 else ""
+            q = rest[2] if len(rest) >= 3 else ""
+            return handle_inline_enter(sp, cid, q) if sp else 1
+        if cb == "_on_pick":
+            return handle_inline_pick(rest[0], rest[1], rest[2] if len(rest) >= 3 else "") if len(rest) >= 2 else 1
+        if cb == "_on_rename":
+            return handle_inline_rename_start(rest[0], rest[1] if len(rest) >= 2 else "") if rest else 1
+        if cb == "_on_fts":
+            return handle_inline_fts_toggle(rest[0]) if rest else 1
+        if cb == "_on_change":
+            return handle_inline_change(rest[0], rest[1] if len(rest) >= 2 else "") if rest else 1
+        if cb == "_on_delete":
+            return handle_inline_delete(rest[0], rest[1:]) if rest else 1
+        if cb == "_on_slim":
+            return handle_inline_slim(rest[0], rest[1:]) if rest else 1
+        if cb == "_on_esc":
+            return handle_inline_esc(rest[0]) if rest else 1
+
+    action_file: str | None = None
+    dry_run = False
+    show_all = False
+    here_only = False
+    sort_by = "time"
+    fts_mode = False
+    fts_init_q = ""
+    assume_yes = False
+    pos: list[str] = []
+
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--action-file" and i + 1 < len(args):
+            action_file = args[i + 1]
+            i += 2
+            continue
+        if tok == "--dry-run":
+            dry_run = True
+            i += 1
+            continue
+        if tok in ("-a", "--all"):
+            show_all = True
+            i += 1
+            continue
+        if tok in ("-p", "--here", "--cwd"):
+            here_only = True
+            i += 1
+            continue
+        if tok in ("-s", "--size"):
+            sort_by = "size"
+            i += 1
+            continue
+        if tok in ("-f", "--fts", "--search"):
+            fts_mode = True
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                fts_init_q = args[i + 1]
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok in ("-y", "--yes"):
+            assume_yes = True
+            i += 1
+            continue
+        pos.append(tok)
+        i += 1
+
+    if fts_mode and not pos:
+        return launch_fzf(
+            show_all=show_all,
+            here_only=here_only,
+            sort_by=sort_by,
+            fts_mode=True,
+            initial_query=fts_init_q,
+            action_file=action_file,
+            dry_run=dry_run,
+        )
+
+    if not pos:
+        return launch_fzf(
+            show_all=show_all,
+            here_only=here_only,
+            sort_by=sort_by,
+            action_file=action_file,
+            dry_run=dry_run,
+        )
+
+    cmd = pos[0]
+    rest = pos[1:]
+
+    if cmd in ("-h", "--help", "help"):
+        return print_help()
+    if cmd in ("ls", "list"):
+        return cmd_list(show_all=show_all, here_only=here_only, sort_by=sort_by)
+    if cmd in ("go", "switch", "resume", "open"):
+        return cmd_go_or_new(" ".join(rest), mode="resume", action_file=action_file, dry_run=dry_run)
+    if cmd == "new":
+        return cmd_go_or_new(" ".join(rest), mode="new", action_file=action_file, dry_run=dry_run)
+    if cmd == "search":
+        return launch_fzf(
+            show_all=show_all,
+            here_only=here_only,
+            sort_by=sort_by,
+            fts_mode=True,
+            initial_query=" ".join(rest),
+            action_file=action_file,
+            dry_run=dry_run,
+        )
+    if cmd == "rename":
+        if len(rest) < 2:
+            print(f"{C_RED}用法: agys rename <ID前几位> <新标题>{RST}")
+            return 1
+        return cmd_rename_cli(rest[0], " ".join(rest[1:]))
+    if cmd in ("slim", "compact"):
+        if not rest:
+            print(f"{C_RED}用法: agys slim <ID前几位... | all>{RST}")
+            return 1
+        return cmd_slim_cli(rest, assume_yes=assume_yes)
+    if cmd in ("rm", "del", "delete", "clean"):
+        if not rest:
+            print(f"{C_RED}用法: agys rm <ID前几位...>{RST}")
+            return 1
+        return cmd_delete_cli(rest, assume_yes=assume_yes)
+    if cmd in ("clean-orphans", "prune"):
+        return cmd_clean_orphans(assume_yes=assume_yes)
+
+    return cmd_go_or_new(" ".join(pos), mode="resume", action_file=action_file, dry_run=dry_run)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

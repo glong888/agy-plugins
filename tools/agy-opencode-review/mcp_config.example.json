@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "opencode-review": {
+      "command": "python3",
+      "args": [
+        "${HOME}/.local/share/agy-opencode-review/server.py"
+      ]
+    }
+  }
+}

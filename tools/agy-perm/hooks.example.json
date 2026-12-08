@@ -1,0 +1,29 @@
+{
+  "agy-smart-permissions": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${HOME}/.config/agy/hooks/perm_gate.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${HOME}/.config/agy/hooks/perm_gate.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

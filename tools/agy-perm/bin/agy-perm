@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Mid-session permission & HUD controller for Antigravity CLI (agy).
+
+Usage inside agy prompt (prefix with !, short alias: !ap):
+  !ap                  Show active profile, HUD & notification status + quick copy menu
+  !ap dev              Switch to ⚡开发档 (smart safe auto-approve + high-impact ask)
+  !ap strict           Switch to 🔒严格档 (confirm every write/exec, ignoring cache)
+  !ap turbo [30m]      Switch to 🚀放行档 (auto-approve all except hard-deny; default 30m TTL)
+  !ap -w turbo [20m]   Apply override ONLY to current directory ($PWD)
+  !ap -w clear         Remove override for current directory
+  !ap off              Bypass dynamic hook rules (keep hard-deny only)
+  !ap hud 2|1          Switch status bar between 2-line visual HUD and 1-line compact bar
+  !ap notify on|off    Toggle silent KDE Plasma desktop notifications
+  !ap notify test      Send a silent persistent test notification to KDE Plasma
+  (All '!agy-perm ...' forms work identically.)
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+import time
+
+CONFIG_DIR = os.path.expanduser("~/.config/agy")
+if CONFIG_DIR not in sys.path:
+    sys.path.insert(0, CONFIG_DIR)
+
+import notifier  # noqa: E402
+import perm_core  # noqa: E402
+
+RST = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+CYAN = "\033[36m"
+MAGENTA = "\033[35m"
+RED = "\033[31m"
+
+PROFILE_LABELS = {
+    "dev": f"{GREEN}⚡ dev (智能开发档){RST}",
+    "strict": f"{MAGENTA}🔒 strict (严格确认档){RST}",
+    "turbo": f"{YELLOW}🚀 turbo (自动放行档){RST}",
+    "off": f"{DIM}○ off (仅原生规则){RST}",
+}
+
+DURATION_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(s|sec|m|min|h|hr|d)?$", re.IGNORECASE)
+
+
+def parse_duration(raw: str) -> float | None:
+    """Parse duration like '30m', '2h', '90s', 'forever', '0' into seconds (None = no expiry)."""
+    s = raw.strip().lower()
+    if s in ("0", "inf", "forever", "none", " permanent", "perm", "always"):
+        return None
+    m = DURATION_RE.match(s)
+    if not m:
+        raise ValueError(f"无法识别的时长格式: '{raw}'（示例: 30m, 2h, 45s, forever）")
+    val = float(m.group(1))
+    unit = (m.group(2) or "m").lower()
+    if unit.startswith("s"):
+        return val
+    if unit.startswith("m"):
+        return val * 60.0
+    if unit.startswith("h"):
+        return val * 3600.0
+    if unit.startswith("d"):
+        return val * 86400.0
+    return val * 60.0
+
+
+def fmt_rem(seconds: float | None) -> str:
+    if seconds is None:
+        return "常驻"
+    s = int(max(0, round(seconds)))
+    if s >= 3600:
+        h, rem = divmod(s, 3600)
+        return f"剩余 {h}h{rem // 60:02d}m 后自动回退 dev"
+    if s >= 60:
+        m, sec = divmod(s, 60)
+        return f"剩余 {m}m{sec:02d}s 后自动回退 dev"
+    return f"剩余 {s}s 后自动回退 dev"
+
+
+def print_status(cwd: str) -> int:
+    now = time.time()
+    info = perm_core.resolve_active_profile(cwd=cwd, now=now)
+    state = perm_core.load_json(perm_core.STATE_PATH)
+
+    prof = info["profile"]
+    scope_str = f"当前目录覆盖 ({info['workspace']})" if info["scope"] == "workspace" else "全局配置"
+    rem_str = fmt_rem(info["remaining_sec"])
+    notif_str = f"{GREEN}开启 (100% 静默常驻){RST}" if info["notify_enabled"] else f"{RED}已关闭{RST}"
+    hud_str = "双行真彩仪表盘 (2 行)" if info["hud_lines"] == 2 else "紧凑单行状态栏 (1 行)"
+
+    print(f"{BOLD}{CYAN}━━ Antigravity (agy) 实时控制面板 ━━{RST}")
+    print(f"  当前生效档位 : {PROFILE_LABELS.get(prof, prof)}  {DIM}[{scope_str} · {rem_str}]{RST}")
+    print(f"  状态栏模式   : {hud_str}")
+    print(f"  KDE 静默弹窗 : {notif_str}")
+
+    ws_map = state.get("workspaces")
+    if isinstance(ws_map, dict) and ws_map:
+        active_ws = []
+        for k, v in ws_map.items():
+            if not isinstance(v, dict):
+                continue
+            exp = v.get("expires_at")
+            if isinstance(exp, (int, float)) and now >= float(exp):
+                continue
+            r = max(0.0, float(exp) - now) if isinstance(exp, (int, float)) else None
+            active_ws.append(f"    • {k} -> {v.get('profile')} ({fmt_rem(r)})")
+        if active_ws:
+            print("  目录级覆盖   :")
+            for line in active_ws:
+                print(line)
+
+    print(f"\n{DIM}  不用背命令 —— 随时输入 !ap 查看，直接照抄下面任一行:{RST}")
+    print(f"    {CYAN}!ap dev{RST}          开发档 (默认: 安全放行，高危操作才问)")
+    print(f"    {CYAN}!ap strict{RST}       严格档 (每次修改和命令都确认)")
+    print(f"    {CYAN}!ap turbo [30m]{RST}  放行档 (全放行，默认 30 分钟后回退 dev)")
+    print(f"    {CYAN}!ap -w turbo{RST}     仅当前目录放行 (用 {CYAN}-w clear{RST} 清除)")
+    print(f"    {CYAN}!ap hud 1 / 2{RST}    切换 1 行紧凑 / 2 行仪表盘")
+    print(f"    {CYAN}!ap notify off{RST}   开关 KDE 静默弹窗 ({CYAN}on / off / test{RST})")
+    print(f"{DIM}  提示: 也可以直接在对话里输入 /perm 点选按钮，或直接用中文告诉我帮你切。{RST}")
+    return 0
+
+
+def print_help() -> int:
+    print(__doc__.strip())
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(argv if argv is not None else sys.argv[1:])
+    cwd = os.getcwd()
+
+    if not args or args[0] in ("status", "-s", "--status"):
+        return print_status(cwd)
+
+    if args[0] in ("-h", "--help", "help"):
+        return print_help()
+
+    ws_mode = False
+    if args[0] in ("-w", "--workspace", "--here"):
+        ws_mode = True
+        args = args[1:]
+        if not args:
+            print(f"{RED}用法错误: -w 后需跟档位名或 clear（例如: !agy-perm -w turbo 20m）{RST}")
+            return 1
+
+    cmd = args[0].lower()
+    state = perm_core.load_json(perm_core.STATE_PATH)
+    now = time.time()
+
+    # Clean expired workspace entries opportunistically
+    if isinstance(state.get("workspaces"), dict):
+        cleaned = {}
+        for k, v in state["workspaces"].items():
+            if isinstance(v, dict):
+                exp = v.get("expires_at")
+                if isinstance(exp, (int, float)) and now >= float(exp):
+                    continue
+                cleaned[k] = v
+        state["workspaces"] = cleaned
+
+    if cmd == "hud":
+        if len(args) < 2 or args[1] not in ("1", "2"):
+            print(f"{RED}用法: !agy-perm hud 2  或  !agy-perm hud 1{RST}")
+            return 1
+        lines = int(args[1])
+        state["hud_lines"] = lines
+        perm_core.save_json_atomic(perm_core.STATE_PATH, state)
+        desc = "双行真彩仪表盘" if lines == 2 else "紧凑单行状态栏"
+        print(f"{GREEN}✓ 状态栏已切换为: {desc} ({lines} 行){RST}")
+        return 0
+
+    if cmd in ("notify", "notif"):
+        sub = args[1].lower() if len(args) >= 2 else "status"
+        if sub in ("on", "true", "1", "enable"):
+            state["notify_enabled"] = True
+            perm_core.save_json_atomic(perm_core.STATE_PATH, state)
+            print(f"{GREEN}✓ KDE 静默常驻弹窗已开启{RST}")
+            return 0
+        if sub in ("off", "false", "0", "disable"):
+            state["notify_enabled"] = False
+            perm_core.save_json_atomic(perm_core.STATE_PATH, state)
+            print(f"{YELLOW}○ KDE 静默常驻弹窗已暂停{RST}")
+            return 0
+        if sub == "test":
+            return notifier.main(["--self-test"])
+        return print_status(cwd)
+
+    if cmd in ("clear", "reset"):
+        if ws_mode:
+            ws_abs, _ = perm_core.normalize_path(cwd)
+            ws_map = state.get("workspaces") if isinstance(state.get("workspaces"), dict) else {}
+            ws_map.pop(ws_abs, None)
+            ws_map.pop(cwd, None)
+            state["workspaces"] = ws_map
+            perm_core.save_json_atomic(perm_core.STATE_PATH, state)
+            print(f"{GREEN}✓ 已清除目录 {ws_abs} 的临时权限覆盖{RST}")
+            return print_status(cwd)
+        state["profile"] = "dev"
+        state["expires_at"] = None
+        state["workspaces"] = {}
+        perm_core.save_json_atomic(perm_core.STATE_PATH, state)
+        print(f"{GREEN}✓ 已重置全部权限档位为默认 dev{RST}")
+        return print_status(cwd)
+
+    if cmd not in perm_core.VALID_PROFILES:
+        print(f"{RED}未知指令或档位: '{cmd}'。可选档位: dev, strict, turbo, off, hud, notify, clear{RST}")
+        return 1
+
+    # Default safety TTL for turbo is 30m unless user explicitly specifies duration or 'forever'
+    duration_sec: float | None = None
+    if len(args) >= 2:
+        try:
+            duration_sec = parse_duration(args[1])
+        except ValueError as exc:
+            print(f"{RED}{exc}{RST}")
+            return 1
+    elif cmd == "turbo":
+        duration_sec = 30 * 60.0
+
+    expires_at = (now + duration_sec) if duration_sec is not None else None
+
+    if ws_mode:
+        ws_abs, _ = perm_core.normalize_path(cwd)
+        ws_map = state.get("workspaces") if isinstance(state.get("workspaces"), dict) else {}
+        ws_map[ws_abs] = {
+            "profile": cmd,
+            "expires_at": expires_at,
+            "updated_at": now,
+        }
+        state["workspaces"] = ws_map
+        perm_core.save_json_atomic(perm_core.STATE_PATH, state)
+        print(f"{GREEN}✓ 已设置当前目录 ({ws_abs}) 权限档位 → {PROFILE_LABELS[cmd]} ({fmt_rem(duration_sec)}){RST}")
+    else:
+        state["profile"] = cmd
+        state["expires_at"] = expires_at
+        state["updated_at"] = now
+        perm_core.save_json_atomic(perm_core.STATE_PATH, state)
+        print(f"{GREEN}✓ 已切换全局权限档位 → {PROFILE_LABELS[cmd]} ({fmt_rem(duration_sec)}){RST}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
