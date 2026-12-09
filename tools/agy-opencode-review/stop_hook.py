@@ -152,6 +152,7 @@ def _handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
 
     art_dir = str(payload.get("artifactDirectoryPath") or "").strip()
     by_repo: dict[str, list[str]] = {}
+    roots_by_dir: dict[str, str | None] = {}
     for raw_path in raw_paths:
         abs_p = _expand_path_str(raw_path)
         if not os.path.isabs(abs_p):
@@ -166,8 +167,10 @@ def _handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         if not review_lib.is_code_file(real_p):
             continue
 
-        parent_dir = os.path.dirname(real_p) if os.path.isfile(real_p) or not os.path.isdir(real_p) else real_p
-        git_root = review_lib.get_git_root(parent_dir) if os.path.isdir(parent_dir) else None
+        parent_dir = real_p if os.path.isdir(real_p) else os.path.dirname(real_p)
+        if parent_dir not in roots_by_dir:
+            roots_by_dir[parent_dir] = review_lib.get_git_root(parent_dir) if os.path.isdir(parent_dir) else None
+        git_root = roots_by_dir[parent_dir]
 
         # Ignore throwaway non-git scratch scripts in /tmp
         if not git_root and _is_under_dir(real_p, "/tmp"):
@@ -194,6 +197,7 @@ def _handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                 "cwd": cur.get("cwd") or legacy_root,
                 "touched_files": list(cur.get("touched_files") or [])[-50:],
                 "last_prompted_hash": cur.get("last_prompted_hash", ""),
+                "last_prompted_turn": cur.get("last_prompted_turn", ""),
                 "ts": cur.get("ts", now),
             }
         for r_root, files in by_repo.items():
@@ -207,6 +211,7 @@ def _handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                 "cwd": os.path.realpath(eff_cwd) if os.path.isdir(eff_cwd) else r_root,
                 "touched_files": touched[-50:],
                 "last_prompted_hash": prev.get("last_prompted_hash", ""),
+                "last_prompted_turn": prev.get("last_prompted_turn", ""),
                 "ts": now,
             }
         first_root = next(iter(by_repo))
@@ -326,28 +331,15 @@ def _inspect_single_repo(
         _clear_repo_dirty(conv_id, repo_root, expected_ts=entry_ts)
         return None
 
-    touched_existing = [
-        p for p in (repo_entry.get("touched_files") or [])
-        if isinstance(p, str) and os.path.isfile(p)
-    ]
-
-    git_root, git_probe_err = review_lib.probe_git_root(repo_root)
-    if git_probe_err:
+    info = review_lib.inspect_git_changes(repo_root, scope="uncommitted")
+    if info.get("read_errors"):
         return {
             "kind": "error",
             "state_key": repo_root,
             "cwd": repo_root,
-            "error": git_probe_err,
+            "error": "; ".join(info["read_errors"]),
         }
-    if git_root:
-        info = review_lib.inspect_git_changes(git_root, scope="uncommitted")
-        if info.get("read_errors"):
-            return {
-                "kind": "error",
-                "state_key": repo_root,
-                "cwd": git_root,
-                "error": "; ".join(info["read_errors"]),
-            }
+    if info.get("is_git"):
         if not info.get("code_files"):
             _clear_repo_dirty(conv_id, repo_root, expected_ts=entry_ts)
             return None
@@ -384,6 +376,10 @@ def _inspect_single_repo(
         }
 
     # Non-git workspace fallback: inspect touched code files directly
+    touched_existing = [
+        p for p in (repo_entry.get("touched_files") or [])
+        if isinstance(p, str) and os.path.isfile(p)
+    ]
     if not touched_existing:
         _clear_repo_dirty(conv_id, repo_root, expected_ts=entry_ts)
         return None

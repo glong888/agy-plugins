@@ -10,9 +10,11 @@ import os
 import re
 import signal
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
+import uuid
 from contextlib import contextmanager
 from typing import Any
 
@@ -23,8 +25,8 @@ OPENCODE_BIN = (
 )
 DEFAULT_AGENT = os.environ.get("AGY_REVIEW_AGENT", "agy-reviewer")
 DEFAULT_MODEL = os.environ.get("AGY_REVIEW_MODEL", "openai-stable/gpt-6.2-sol")
-DEFAULT_TIMEOUT_SEC = int(os.environ.get("AGY_REVIEW_TIMEOUT", "150"))
-MAX_TIMEOUT_SEC = 170
+DEFAULT_TIMEOUT_SEC = 240
+MAX_TIMEOUT_SEC = 270
 MAX_INLINE_DIFF_BYTES = 96_000
 MAX_UNTRACKED_FILE_BYTES = 64_000
 MAX_EXPLICIT_FILE_BYTES = 24_000
@@ -276,6 +278,62 @@ def is_review_disabled() -> bool:
     if os.environ.get("AGY_GPT_REVIEW_DISABLED", "").strip().lower() in ("1", "true", "yes", "on"):
         return True
     return os.path.exists(DISABLE_FLAG_PATH)
+
+
+def review_timeout_sec(override: int | None = None) -> int:
+    value = override if override is not None else os.environ.get("AGY_REVIEW_TIMEOUT", DEFAULT_TIMEOUT_SEC)
+    try:
+        return max(30, min(MAX_TIMEOUT_SEC, int(value)))
+    except (ValueError, TypeError) as exc:
+        raise ValueError("AGY_REVIEW_TIMEOUT must be an integer number of seconds") from exc
+
+
+def remaining_review_time(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Review time budget exhausted; retry review_code with a smaller scope.")
+    return remaining
+
+
+@contextmanager
+def _review_workspace(repo_root: str, previous_session: str):
+    """Keep the empty CLI location addressable for subsequent turns in this review."""
+    cache = os.environ.get("XDG_CACHE_HOME", "")
+    if not os.path.isabs(cache):
+        cache = os.path.expanduser("~/.cache")
+    parent = os.path.join(cache, "agy-opencode-review", "workspaces")
+    if _is_within_dir(os.path.realpath(parent), repo_root):
+        parent = os.path.join(tempfile.gettempdir(), f"agy-review-workspaces-{os.getuid()}")
+
+    def require_private_directory(path: str) -> None:
+        st = os.lstat(path)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise RuntimeError(f"OpenCode review workspace must be a private directory: {path}")
+
+    def location(session_id: str) -> str:
+        key = hashlib.sha256(os.fsencode(repo_root) + b"\0" + session_id.encode("utf-8")).hexdigest()
+        return os.path.join(parent, key)
+
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    require_private_directory(parent)
+    if previous_session:
+        directory = location(previous_session)
+        if os.path.lexists(directory):
+            require_private_directory(directory)
+            yield directory, previous_session
+            return
+
+    session_id = f"ses_{uuid.uuid4().hex}"
+    directory = location(session_id)
+    os.mkdir(directory, mode=0o700)
+    try:
+        yield directory, session_id
+    except BaseException:
+        try:
+            os.rmdir(directory)  # Only remove an empty location from this failed attempt.
+        except OSError:
+            pass
+        raise
 
 
 def is_secret_file(path_str: str) -> bool:
@@ -592,9 +650,19 @@ def _isolated_git_env(cwd: str, base_env: dict[str, str], timeout: int = 5):
         yield iso_env
 
 
-def run_git(cwd: str, args: list[str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
-    git_env = _clean_base_git_env()
+def run_git(
+    cwd: str, args: list[str], timeout: int = 15, *, isolated_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    if isolated_env is not None:
+        return _run_git_command(cwd, args, timeout, isolated_env)
+    base_env = _clean_base_git_env()
+    if args == ["rev-parse", "--show-toplevel"]:
+        return _run_git_command(cwd, args, timeout, base_env)
+    with _isolated_git_env(cwd, base_env, timeout=min(5, timeout)) as env:
+        return _run_git_command(cwd, args, timeout, env)
 
+
+def _run_git_command(cwd: str, args: list[str], timeout: int, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     cmd = [
         "git",
         "--no-pager",
@@ -604,39 +672,12 @@ def run_git(cwd: str, args: list[str], timeout: int = 15) -> subprocess.Complete
         "-c", "core.fsmonitor=false",
         *args,
     ]
-    if args and args[0] == "rev-parse" and "--show-toplevel" in args and "--git-dir" not in args:
-        raw_res = subprocess.run(
-            cmd,
-            cwd=cwd,
-            env=git_env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=False,
-            timeout=timeout,
-        )
-        return subprocess.CompletedProcess(
-            raw_res.args,
-            raw_res.returncode,
-            stdout=os.fsdecode(raw_res.stdout),
-            stderr=_bytes_err(raw_res.stderr),
-        )
-
-    with _isolated_git_env(cwd, git_env, timeout=min(5, timeout)) as iso_env:
-        raw_res = subprocess.run(
-            cmd,
-            cwd=cwd,
-            env=iso_env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=False,
-            timeout=timeout,
-        )
-        return subprocess.CompletedProcess(
-            raw_res.args,
-            raw_res.returncode,
-            stdout=os.fsdecode(raw_res.stdout),
-            stderr=_bytes_err(raw_res.stderr),
-        )
+    raw_res = subprocess.run(
+        cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
+    )
+    return subprocess.CompletedProcess(
+        raw_res.args, raw_res.returncode, stdout=os.fsdecode(raw_res.stdout), stderr=_bytes_err(raw_res.stderr),
+    )
 
 
 def _check_agent_strict_deny(md_path: str) -> tuple[bool, str]:
@@ -720,7 +761,7 @@ def _evaluate_resolved_opencode_permissions(perms: Any, agent_label: str) -> tup
     return True, ""
 
 
-def _verify_agent_sandbox(agent_name: str, env: dict[str, str], sandbox_cwd: str) -> None:
+def _verify_agent_sandbox(agent_name: str, env: dict[str, str], sandbox_cwd: str, timeout: float = 15) -> None:
     xdg_cfg = env.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
     global_agent = os.path.join(xdg_cfg, "opencode", "agents", f"{agent_name}.md")
     if not os.path.isfile(global_agent):
@@ -745,7 +786,7 @@ def _verify_agent_sandbox(agent_name: str, env: dict[str, str], sandbox_cwd: str
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=15,
+            timeout=timeout,
         )
     except Exception as exc:
         raise RuntimeError(f"Refusing review: unable to inspect OpenCode runtime permissions ({exc})") from exc
@@ -795,15 +836,15 @@ def get_git_root(cwd: str) -> str | None:
     return root
 
 
-def _probe_git_has_head(repo_root: str) -> tuple[bool, str | None]:
+def _probe_git_has_head(repo_root: str, isolated_env: dict[str, str] | None = None) -> tuple[bool, str | None]:
     try:
-        res = run_git(repo_root, ["rev-parse", "--verify", "--quiet", "HEAD"], timeout=5)
+        res = run_git(repo_root, ["rev-parse", "--verify", "--quiet", "HEAD"], timeout=5, isolated_env=isolated_env)
         if res.returncode == 0:
             return True, None
-        sym = run_git(repo_root, ["symbolic-ref", "-q", "HEAD"], timeout=5)
+        sym = run_git(repo_root, ["symbolic-ref", "-q", "HEAD"], timeout=5, isolated_env=isolated_env)
         ref_name = _strip_single_git_eol_str(sym.stdout)
         if sym.returncode == 0 and ref_name.startswith("refs/"):
-            chk = run_git(repo_root, ["show-ref", "--verify", "--quiet", ref_name], timeout=5)
+            chk = run_git(repo_root, ["show-ref", "--verify", "--quiet", ref_name], timeout=5, isolated_env=isolated_env)
             if chk.returncode == 1:
                 return False, None
             return False, f"git HEAD ref check failed for {ref_name} (rc={chk.returncode})"
@@ -842,24 +883,8 @@ def _normalize_git_paths(repo_root: str, cwd: str, paths: list[Any] | None) -> l
     return out
 
 
-def _list_untracked_files(repo_root: str, rel_paths: list[str], read_errors: list[str] | None = None) -> list[str]:
-    cmd = ["ls-files", "-z", "--others", "--exclude-standard"]
-    if rel_paths:
-        cmd.extend(["--", *rel_paths])
-    try:
-        res = run_git(repo_root, cmd, timeout=10)
-    except Exception as exc:
-        if read_errors is not None:
-            read_errors.append(f"git ls-files error: {exc}")
-        return []
-    if res.returncode != 0:
-        if read_errors is not None:
-            read_errors.append(f"git ls-files failed (rc={res.returncode})")
-        return []
-    return [item for item in res.stdout.split("\x00") if item]
-
-
 def _parse_numstat(output: str) -> tuple[list[str], int]:
+    """Return eligible paths and changed *code* lines from the same numstat pass."""
     files: list[str] = []
     total_lines = 0
     records = output.split("\x00") if "\x00" in output else output.splitlines()
@@ -872,8 +897,9 @@ def _parse_numstat(output: str) -> tuple[list[str], int]:
         added, deleted, path = parts
         if not path or is_secret_file(path):
             continue
-        if path not in files:
-            files.append(path)
+        files.append(path)  # --no-renames emits one record per path
+        if not is_code_file(path):
+            continue
         if added.isdigit():
             total_lines += int(added)
         if deleted.isdigit():
@@ -943,14 +969,28 @@ def inspect_git_changes(
             "read_errors": [],
             "diff_complete": True,
         }
+    try:
+        with _isolated_git_env(repo_root, _clean_base_git_env()) as env:
+            return _inspect_git_snapshot(cwd, repo_root, scope, ref, rel_paths, env)
+    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        return {
+            "is_git": True, "repo_root": repo_root, "scope": scope,
+            "all_files": [], "code_files": [], "diff_complete": False,
+            "read_errors": [f"Git snapshot inspection failed: {exc}"],
+        }
+
+
+def _inspect_git_snapshot(
+    cwd: str, repo_root: str, scope: str, ref: str | None, rel_paths: list[str], env: dict[str, str],
+) -> dict[str, Any]:
     read_errors: list[str] = []
-    has_head, head_err = _probe_git_has_head(repo_root)
+    has_head, head_err = _probe_git_has_head(repo_root, isolated_env=env)
     if head_err:
         read_errors.append(head_err)
 
-    def _git_out(cmd_args: list[str]) -> str:
+    def _git_out(cmd_args: list[str], timeout: int = 15) -> str:
         try:
-            res = run_git(repo_root, cmd_args)
+            res = run_git(repo_root, cmd_args, timeout=timeout, isolated_env=env)
         except Exception as exc:
             read_errors.append(f"git {' '.join(cmd_args[:2])} error: {exc}")
             return ""
@@ -959,93 +999,45 @@ def inspect_git_changes(
             return ""
         return res.stdout
 
-    status_out = _git_out(["status", "--short", "--", *rel_paths] if rel_paths else ["status", "--short"])
+    pathspec = ["--", *rel_paths] if rel_paths else []
+    status_out = _git_out(["status", "--short", *pathspec])
     status_lines = [
         ln for ln in status_out.splitlines()
         if ln.strip() and not is_secret_file(ln[3:].strip().split(" -> ")[-1])
     ]
 
-    tracked_files: list[str] = []
-    tracked_diff_chunks: list[str] = []
-    code_lines_changed = 0
-    untracked_files: list[str] = []
-
     if scope == "staged":
-        num_args = ["diff", "--cached", "--no-ext-diff", "--no-textconv", "-z", "--no-renames", "--numstat", "--no-color"]
-        if rel_paths:
-            num_args.extend(["--", *rel_paths])
-        t_files, _ = _parse_numstat(_git_out(num_args))
-        tracked_files = [f for f in t_files if not is_secret_file(f)]
-        if tracked_files:
-            code_tracked = [f for f in tracked_files if is_code_file(f)]
-            if code_tracked:
-                _, code_lines_changed = _parse_numstat(
-                    _git_out(["diff", "--cached", "--no-ext-diff", "--no-textconv", "-z", "--no-renames", "--numstat", "--no-color", "--", *code_tracked])
-                )
-            diff_text = _git_out(["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "--", *tracked_files])
-            tracked_diff_chunks.append(diff_text)
+        comparisons = [["--cached"]]
     elif scope == "commit":
         clean_ref = (ref or "HEAD~1..HEAD").strip()
         if clean_ref.startswith("-"):
             raise ValueError(f"Invalid git ref: {clean_ref!r}")
-        num_args = ["diff", "--no-ext-diff", "--no-textconv", "-z", "--no-renames", "--numstat", "--no-color", clean_ref]
-        if rel_paths:
-            num_args.extend(["--", *rel_paths])
-        res_num = run_git(repo_root, num_args)
-        if res_num.returncode != 0:
-            raise ValueError(f"git diff failed for ref {clean_ref!r}: {res_num.stderr.strip()}")
-        t_files, _ = _parse_numstat(res_num.stdout)
-        tracked_files = [f for f in t_files if not is_secret_file(f)]
-        if tracked_files:
-            code_tracked = [f for f in tracked_files if is_code_file(f)]
-            if code_tracked:
-                _, code_lines_changed = _parse_numstat(
-                    _git_out(["diff", "--no-ext-diff", "--no-textconv", "-z", "--no-renames", "--numstat", "--no-color", clean_ref, "--", *code_tracked])
-                )
-            diff_text = _git_out(["diff", "--no-ext-diff", "--no-textconv", "--no-color", clean_ref, "--", *tracked_files])
-            tracked_diff_chunks.append(diff_text)
+        comparisons = [[clean_ref]]
     else:
-        # scope == "uncommitted"
-        if has_head:
-            num_args = ["diff", "HEAD", "--no-ext-diff", "--no-textconv", "-z", "--no-renames", "--numstat", "--no-color"]
-            if rel_paths:
-                num_args.extend(["--", *rel_paths])
-            t_files, _ = _parse_numstat(_git_out(num_args))
-            tracked_files = [f for f in t_files if not is_secret_file(f)]
-            if tracked_files:
-                code_tracked = [f for f in tracked_files if is_code_file(f)]
-                if code_tracked:
-                    _, code_lines_changed = _parse_numstat(
-                        _git_out(["diff", "HEAD", "--no-ext-diff", "--no-textconv", "-z", "--no-renames", "--numstat", "--no-color", "--", *code_tracked])
-                    )
-                tracked_diff_chunks.append(
-                    _git_out(["diff", "HEAD", "--no-ext-diff", "--no-textconv", "--no-color", "--", *tracked_files])
-                )
-        else:
-            # Repo without initial commit: combine cached + unstaged
-            staged_files, _ = _parse_numstat(
-                _git_out(["diff", "--cached", "--no-ext-diff", "--no-textconv", "-z", "--no-renames", "--numstat", "--no-color", *(["--", *rel_paths] if rel_paths else [])])
-            )
-            unstaged_files, _ = _parse_numstat(
-                _git_out(["diff", "--no-ext-diff", "--no-textconv", "-z", "--no-renames", "--numstat", "--no-color", *(["--", *rel_paths] if rel_paths else [])])
-            )
-            seen: set[str] = set()
-            for f in staged_files + unstaged_files:
-                if f not in seen and not is_secret_file(f):
-                    seen.add(f)
-                    tracked_files.append(f)
-            if tracked_files:
-                code_tracked = [f for f in tracked_files if is_code_file(f)]
-                if code_tracked:
-                    _, c1 = _parse_numstat(_git_out(["diff", "--cached", "--no-ext-diff", "--no-textconv", "-z", "--no-renames", "--numstat", "--no-color", "--", *code_tracked]))
-                    _, c2 = _parse_numstat(_git_out(["diff", "--no-ext-diff", "--no-textconv", "-z", "--no-renames", "--numstat", "--no-color", "--", *code_tracked]))
-                    code_lines_changed = c1 + c2
-                tracked_diff_chunks.append(_git_out(["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "--", *tracked_files]))
-                tracked_diff_chunks.append(_git_out(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--", *tracked_files]))
+        # Before the first commit, inspect the index and the worktree separately.
+        comparisons = [["HEAD"]] if has_head else [["--cached"], []]
 
-        raw_untracked = _list_untracked_files(repo_root, rel_paths, read_errors=read_errors)
-        untracked_files = []
-        for f in raw_untracked:
+    tracked_files: list[str] = []
+    tracked_diff_chunks: list[str] = []
+    code_lines_changed = 0
+    for comparison in comparisons:
+        diff_args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", *comparison]
+        numstat = run_git(repo_root, [*diff_args, "-z", "--no-renames", "--numstat", *pathspec], isolated_env=env)
+        if numstat.returncode != 0:
+            if scope == "commit":
+                raise ValueError(f"git diff failed for ref {clean_ref!r}: {numstat.stderr.strip()}")
+            read_errors.append(f"git diff --numstat failed (rc={numstat.returncode})")
+            continue
+        files, lines = _parse_numstat(numstat.stdout)
+        code_lines_changed += lines
+        if files:
+            tracked_files.extend(files)
+            tracked_diff_chunks.append(_git_out([*diff_args, "--", *files]))
+
+    untracked_files: list[str] = []
+    if scope == "uncommitted":
+        raw_untracked = _git_out(["ls-files", "-z", "--others", "--exclude-standard", *pathspec], timeout=10)
+        for f in filter(None, raw_untracked.split("\x00")):
             abs_uf = os.path.join(repo_root, f)
             if os.path.islink(abs_uf):
                 continue
@@ -1061,10 +1053,7 @@ def inspect_git_changes(
             if is_code_file(uf):
                 code_lines_changed += _count_file_lines(os.path.join(repo_root, uf))
 
-    all_files: list[str] = []
-    for f in tracked_files + untracked_files:
-        if f not in all_files:
-            all_files.append(f)
+    all_files = list(dict.fromkeys(tracked_files + untracked_files))
 
     code_files = [f for f in all_files if is_code_file(f)]
     high_risk_files = [f for f in code_files if is_high_risk_path(f)]
@@ -1201,9 +1190,10 @@ def inspect_explicit_files(
         combined += "\n\n... [CONTENT TRUNCATED — 请减少单次 paths 文件数并分批调用 review_code] ..."
 
     code_files = [f for f in resolved_files if is_code_file(f)]
+    repo_root = get_git_root(cwd)
     return {
-        "is_git": get_git_root(cwd) is not None,
-        "repo_root": get_git_root(cwd) or base_dir,
+        "is_git": repo_root is not None,
+        "repo_root": repo_root or base_dir,
         "entries_base_dir": base_dir,
         "request_cwd": base_dir,
         "scope": "files",
@@ -1560,8 +1550,11 @@ def execute_opencode_review(
     paths_hex: list[str] | None = None,
     cwd_hex: str | None = None,
     state_key_hex: str | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Collect changes, invoke OpenCode GPT reviewer, parse output, update state cache."""
+    if deadline is None:
+        deadline = time.monotonic() + review_timeout_sec(timeout_sec)
     if cwd is not None and (not isinstance(cwd, str) or not cwd):
         raise ValueError("'cwd' must be a non-empty string.")
     if cwd_hex is not None and (not isinstance(cwd_hex, str) or not cwd_hex):
@@ -1608,7 +1601,6 @@ def execute_opencode_review(
         raise ValueError(f"Invalid session_id: {session_id!r}")
 
     effective_model = (model or DEFAULT_MODEL).strip()
-    effective_timeout = max(30, min(MAX_TIMEOUT_SEC, int(timeout_sec or DEFAULT_TIMEOUT_SEC)))
 
     snapshot_ts = time.time()
     full_info: dict[str, Any] | None = None
@@ -1656,7 +1648,7 @@ def execute_opencode_review(
                 clear_prompted(info["repo_root"], snapshot_hash=full_info["diff_hash"], conversation_id=conversation_id, turn_id=turn_id, state_key=validated_skey)
                 raise RuntimeError("Repository state changed while collecting batch snapshot; please retry review_code.")
 
-    clear_snapshot_hash = full_info["diff_hash"] if full_info else info.get("diff_hash")
+    clear_snapshot_hash = (full_info or info).get("diff_hash")
     if info.get("read_errors"):
         clear_prompted(info["repo_root"], snapshot_hash=clear_snapshot_hash, conversation_id=conversation_id, turn_id=turn_id, state_key=validated_skey)
         raise RuntimeError(f"Repository inspection failed: {'; '.join(info['read_errors'])}")
@@ -1669,7 +1661,7 @@ def execute_opencode_review(
             "message": f"未检测到可审查变更（scope={scope_norm}），已跳过 GPT 调用。",
         }
 
-    prompt = _build_review_prompt(info, focus=focus, is_followup=bool(session_id))
+    session_id = (session_id or "").strip()
     base_cmd = [
         OPENCODE_BIN,
         "run",
@@ -1679,8 +1671,6 @@ def execute_opencode_review(
         "--archived",
         "--format", "json",
     ]
-    if session_id and session_id.strip():
-        base_cmd.extend(["--session", session_id.strip()])
 
     env = os.environ.copy()
     home = os.path.expanduser("~")
@@ -1702,48 +1692,50 @@ def execute_opencode_review(
     env["PATH"] = ":".join(p for p in path_parts if p)
 
     t0 = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="agy-rev-sandbox-") as sandbox_cwd:
-        def _invoke(timeout_budget: float) -> tuple[int, str, str]:
-            if is_cancelled and is_cancelled():
-                raise RuntimeError("Review request cancelled before execution")
-            cmd = [*base_cmd, prompt]
-            proc = subprocess.Popen(
-                cmd,
-                cwd=sandbox_cwd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                start_new_session=True,
-            )
-            if on_proc_change:
-                on_proc_change(proc)
-            try:
-                out, err = proc.communicate(timeout=max(10.0, timeout_budget))
-                return proc.returncode, out, err
-            except subprocess.TimeoutExpired:
-                kill_process_group(proc)
-                try:
-                    proc.communicate(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    pass
-                raise TimeoutError(f"opencode run timed out after {int(timeout_budget)}s")
-            finally:
-                for stream in (proc.stdout, proc.stderr):
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except OSError:
-                            pass
-                if on_proc_change:
-                    on_proc_change(None)
 
+    def _invoke(sandbox_cwd: str, run_session_id: str) -> tuple[int, str, str]:
+        if is_cancelled and is_cancelled():
+            raise RuntimeError("Review request cancelled before execution")
+        prompt = _build_review_prompt(info, focus=focus, is_followup=(session_id == run_session_id))
+        remaining_review_time(deadline)
+        proc = subprocess.Popen(
+            [*base_cmd, "--session", run_session_id, prompt],
+            cwd=sandbox_cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
+        )
+        if on_proc_change:
+            on_proc_change(proc)
         try:
-            _verify_agent_sandbox(DEFAULT_AGENT, env, sandbox_cwd)
-            rc, stdout_text, stderr_text = _invoke(float(effective_timeout))
+            out, err = proc.communicate(timeout=max(0.0, deadline - time.monotonic()))
+            return proc.returncode, out, err
+        except subprocess.TimeoutExpired:
+            kill_process_group(proc)
+            try:
+                proc.communicate(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+            raise TimeoutError("OpenCode review timed out; retry review_code with a smaller scope.")
+        finally:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if on_proc_change:
+                on_proc_change(None)
+
+    try:
+        with _review_workspace(info["repo_root"], session_id) as (sandbox_cwd, run_session_id):
+            _verify_agent_sandbox(DEFAULT_AGENT, env, sandbox_cwd, timeout=min(15, remaining_review_time(deadline)))
+            rc, stdout_text, stderr_text = _invoke(sandbox_cwd, run_session_id)
             used_standalone = True
 
             if is_cancelled and is_cancelled():
@@ -1761,18 +1753,20 @@ def execute_opencode_review(
 
             if parsed["tool_calls"]:
                 raise RuntimeError(f"Review aborted: sandbox violation — OpenCode invoked tools {parsed['tool_calls']}")
-        except Exception:
-            clear_prompted(
-                info["repo_root"],
-                snapshot_hash=clear_snapshot_hash,
-                conversation_id=conversation_id,
-                turn_id=turn_id,
-                state_key=validated_skey,
-            )
-            raise
+            if parsed["session_id"] and parsed["session_id"] != run_session_id:
+                raise RuntimeError("OpenCode returned a different session_id than the requested review session.")
+    except Exception:
+        clear_prompted(
+            info["repo_root"],
+            snapshot_hash=clear_snapshot_hash,
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            state_key=validated_skey,
+        )
+        raise
 
     review_text = parsed["text"] or "(OpenCode 未返回文本内容)"
-    out_sid = parsed["session_id"] or (session_id or "")
+    out_sid = run_session_id
     verdict = parsed["verdict"]
     incomplete_coverage = not info.get("diff_complete", True)
 
@@ -1868,6 +1862,7 @@ def execute_opencode_review(
         "agent": DEFAULT_AGENT,
         "verdict": verdict,
         "session_id": out_sid,
+        "session_restarted": bool(session_id and session_id != out_sid),
         "elapsed_sec": elapsed,
         "tool_calls_count": len(parsed["tool_calls"]),
         "base_dir": entries_base,

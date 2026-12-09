@@ -80,8 +80,18 @@ def merge_json_section(
 
     changed = False
     for key, val in source_section.items():
+        existing = target_section.get(key)
         if key not in target_section or force:
             target_section[key] = val
+            changed = True
+        elif (
+            top_key == "mcpServers" and key == "opencode-review" and isinstance(existing, dict)
+            and isinstance(val, dict) and "timeoutSeconds" in val and "timeoutSeconds" not in existing
+            and existing.get("args") == val.get("args")
+            and os.path.basename(str(existing.get("command", ""))) == val.get("command")
+        ):
+            # Upgrade the managed launcher, keeping the user's command, env and explicit timeout.
+            existing["timeoutSeconds"] = val["timeoutSeconds"]
             changed = True
 
     action = "would merge" if dry_run else ("merged" if changed or not os.path.isfile(target_path) else "kept")

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 PKG_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -22,6 +23,150 @@ import stop_hook  # noqa: E402
 
 
 class TestReviewHookAndLib(unittest.TestCase):
+    def test_installer_upgrades_only_missing_managed_timeout(self) -> None:
+        installer = Path(PKG_DIR).parents[1] / "install.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "HOME": tmp, "XDG_CONFIG_HOME": os.path.join(tmp, ".config")}
+            path = Path(tmp, ".gemini/config/mcp_config.json")
+            path.parent.mkdir(parents=True)
+            args = [os.path.join(tmp, ".local/share/agy-opencode-review/server.py")]
+            managed = {"command": "/usr/bin/python3", "args": args, "env": {"AGY_REVIEW_TIMEOUT": "90"}}
+            explicit = {**managed, "timeoutSeconds": 120}
+            custom = {**managed, "args": ["custom-server.py"]}
+            for existing, expected in (
+                (None, {"command": "python3", "args": args, "timeoutSeconds": 300}),
+                (managed, {**managed, "timeoutSeconds": 300}), (explicit, explicit), (custom, custom),
+            ):
+                with self.subTest(existing=existing):
+                    servers = {"other": {"command": "other"}}
+                    if existing is not None:
+                        servers["opencode-review"] = existing
+                    path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+                    subprocess.run([str(installer), "--only", "agy-opencode-review"], env=env, capture_output=True, check=True)
+                    self.assertEqual(json.loads(path.read_text())["mcpServers"], {**servers, "opencode-review": expected})
+
+    def test_snapshot_reuses_git_isolation_and_counts_only_code_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as repo:
+            subprocess.run(["git", "init", "-q", repo], check=True)
+            source = Path(repo, "app.py")
+            source.write_text("a = 1\nb = 2\n", encoding="utf-8")
+            Path(repo, "notes.md").write_text("notes\n" * 40, encoding="utf-8")
+            subprocess.run(["git", "add", "--", "app.py", "notes.md"], cwd=repo, check=True)
+            source.write_text("a = 1\nb = 3\n", encoding="utf-8")
+
+            def check_snapshot(scope, lines, comparisons, ref=None):
+                with (
+                    mock.patch.object(review_lib, "_isolated_git_env", wraps=review_lib._isolated_git_env) as isolation,
+                    mock.patch.object(review_lib, "run_git", wraps=review_lib.run_git) as git,
+                ):
+                    info = review_lib.inspect_git_changes(repo, scope=scope, ref=ref)
+                isolation.assert_called_once()
+                self.assertEqual(sum("--numstat" in call.args[1] for call in git.call_args_list), comparisons)
+                self.assertEqual(info["read_errors"], [])
+                self.assertEqual(info["code_files"], ["app.py"])
+                self.assertEqual(info["code_lines_changed"], lines)
+                self.assertIn("+b =", info["diff_text"])
+
+            check_snapshot("staged", 2, 1)
+            check_snapshot("uncommitted", 4, 2)  # unborn HEAD, index plus working tree
+            commit = ["git", "-c", "user.name=test", "-c", "user.email=t@t", "commit", "-qm"]
+            subprocess.run([*commit, "initial"], cwd=repo, check=True)
+            check_snapshot("uncommitted", 2, 1)
+            subprocess.run(["git", "add", "--", "app.py"], cwd=repo, check=True)
+            subprocess.run([*commit, "change"], cwd=repo, check=True)
+            check_snapshot("commit", 2, 1, ref="HEAD~1..HEAD")
+
+    def test_review_deadline_includes_queue_and_preflight(self) -> None:
+        clock = [100.0]
+        with tempfile.TemporaryDirectory() as cwd, tempfile.TemporaryDirectory() as cache:
+            Path(cwd, "sample.py").write_text("sample = 1\n", encoding="utf-8")
+            info = review_lib.inspect_explicit_files(cwd, ["sample.py"])
+            params = {"name": "review_code", "arguments": {"cwd": cwd, "scope": "files", "paths": ["sample.py"]}}
+            proc = mock.Mock(returncode=0, stdout=None, stderr=None)
+            proc.communicate.return_value = ('{"type":"text","text":"inconclusive"}', "")
+
+            def acquire(timeout):
+                clock[0] += 30
+                return True
+
+            def verify(*args, timeout):
+                self.assertEqual(timeout, 10)
+                clock[0] += 7
+
+            with (
+                mock.patch.dict(os.environ, {"AGY_REVIEW_TIMEOUT": "40", "XDG_CACHE_HOME": cache}),
+                mock.patch.object(server.time, "monotonic", side_effect=lambda: clock[0]),
+                mock.patch.object(server, "_concurrency_sem") as slots,
+                mock.patch.object(server, "_log"), mock.patch.object(server, "_reply") as reply,
+                mock.patch.object(server.sys, "stderr", new_callable=io.StringIO),
+                mock.patch.object(review_lib, "inspect_explicit_files", return_value=info),
+                mock.patch.object(review_lib, "_verify_agent_sandbox", side_effect=verify),
+                mock.patch.object(subprocess, "Popen", return_value=proc) as launch,
+            ):
+                slots.acquire.side_effect = acquire
+                server._execute_tool_call_worker(17, params)
+                proc.communicate.assert_called_once_with(timeout=3)
+                self.assertFalse(reply.call_args.args[1]["isError"])
+
+                def still_queued(timeout):
+                    clock[0] += 40
+                    return False
+
+                slots.acquire.side_effect = still_queued
+                server._execute_tool_call_worker(18, params)
+                launch.assert_called_once()
+                slots.release.assert_called_once()
+                self.assertTrue(reply.call_args.args[1]["isError"])
+                self.assertIn("budget exhausted", reply.call_args.args[1]["content"][0]["text"])
+
+            self.assertEqual(review_lib.review_timeout_sec(1), 30)
+            self.assertEqual(review_lib.review_timeout_sec(1000), review_lib.MAX_TIMEOUT_SEC)
+            with mock.patch.dict(os.environ, {"AGY_REVIEW_TIMEOUT": "invalid"}):
+                with self.assertRaisesRegex(ValueError, "AGY_REVIEW_TIMEOUT"):
+                    review_lib.review_timeout_sec()
+
+    def test_review_session_reuses_only_its_own_workspace(self) -> None:
+        locations: dict[str, Path] = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = [Path(tmp, name) for name in ("project", "other")]
+            for root in roots:
+                root.mkdir()
+                (root / "sample.py").write_text("value = 1\n", encoding="utf-8")
+
+            def launch(cmd, *, cwd, **kwargs):
+                sid = cmd[cmd.index("--session") + 1]
+                directory = Path(cwd)
+                self.assertTrue(directory.is_dir())
+                self.assertEqual(directory.stat().st_mode & 0o077, 0)
+                self.assertFalse(any(directory.is_relative_to(root) for root in roots))
+                self.assertEqual(list(directory.iterdir()), [])
+                self.assertEqual(cmd[-1].startswith("这是上一轮审查"), sid in locations)
+                self.assertEqual(locations.setdefault(sid, directory), directory)
+                event = {"type": "text", "sessionID": sid, "text": "VERDICT: PASS"}
+                proc = mock.Mock(returncode=0, stdout=None, stderr=None)
+                proc.communicate.return_value = (json.dumps(event), "")
+                return proc
+
+            env = {"XDG_CACHE_HOME": os.path.join(tmp, "cache"), "AGY_REVIEW_STATE_PATH": os.path.join(tmp, "state")}
+            args = {"scope": "files", "paths": ["sample.py"]}
+            with (
+                mock.patch.dict(os.environ, env), mock.patch.object(review_lib, "get_git_root", return_value=None),
+                mock.patch.object(review_lib, "_verify_agent_sandbox"),
+                mock.patch.object(subprocess, "Popen", side_effect=launch),
+            ):
+                first = review_lib.execute_opencode_review(cwd=str(roots[0]), **args)
+                sid = first["session_id"]
+                next_turn = review_lib.execute_opencode_review(cwd=str(roots[0]), session_id=sid, **args)
+                self.assertEqual(next_turn["session_id"], sid)
+                self.assertFalse(next_turn["session_restarted"])
+                other = review_lib.execute_opencode_review(cwd=str(roots[1]), session_id=sid, **args)
+                self.assertNotEqual(other["session_id"], sid)
+                self.assertTrue(other["session_restarted"])
+                locations[sid].rmdir()  # Simulate a cleared cache or a pre-upgrade session.
+                fresh = review_lib.execute_opencode_review(cwd=str(roots[0]), session_id=sid, **args)
+                self.assertNotEqual(fresh["session_id"], sid)
+                self.assertIn("新会话", server._format_review_result(fresh))
+
     def test_extract_paths_and_dry_run_skip(self) -> None:
         paths, eff_cwd, partial = stop_hook._extract_edited_paths(
             "mcp_agy-fast_fast_apply_edits",
@@ -396,10 +541,10 @@ class TestReviewHookAndLib(unittest.TestCase):
                 # Git probe failure (rev-parse error) & diff failure must fail loudly (not silently skip/allow)
                 real_run_git = review_lib.run_git
 
-                def _failing_rev_parse_git(cwd_g, args_g, timeout=15):
+                def _failing_rev_parse_git(cwd_g, args_g, timeout=15, **kwargs):
                     if args_g and args_g[0] == "rev-parse":
                         return subprocess.CompletedProcess(["git", *args_g], 128, stdout="", stderr="fatal: unsafe ownership")
-                    return real_run_git(cwd_g, args_g, timeout=timeout)
+                    return real_run_git(cwd_g, args_g, timeout=timeout, **kwargs)
 
                 with mock.patch.object(review_lib, "run_git", side_effect=_failing_rev_parse_git):
                     with self.assertRaises(RuntimeError):
@@ -416,10 +561,10 @@ class TestReviewHookAndLib(unittest.TestCase):
                     self.assertIn("采集失败", stop_probe_err["reason"])
                     self.assertTrue(review_lib.load_state()["conversations"]["conv-err"]["dirty"])
 
-                def _failing_diff_git(cwd_g, args_g, timeout=15):
+                def _failing_diff_git(cwd_g, args_g, timeout=15, **kwargs):
                     if args_g and args_g[0] == "diff":
                         raise subprocess.TimeoutExpired(["git", *args_g], timeout)
-                    return real_run_git(cwd_g, args_g, timeout=timeout)
+                    return real_run_git(cwd_g, args_g, timeout=timeout, **kwargs)
 
                 with mock.patch.object(review_lib, "run_git", side_effect=_failing_diff_git):
                     with self.assertRaises(RuntimeError):
@@ -675,6 +820,11 @@ class TestReviewHookAndLib(unittest.TestCase):
                 })
                 self.assertEqual(res1["decision"], "continue")
 
+                # A no-op write notification must preserve both halves of the dedup key.
+                stop_hook._handle_post_tool_use({
+                    "conversationId": "conv-dedup", "cwd": repo,
+                    "toolCall": {"name": "write_file", "args": {"Path": "a.py"}},
+                })
                 res2 = stop_hook._handle_stop({
                     "conversationId": "conv-dedup",
                     "cwd": repo,

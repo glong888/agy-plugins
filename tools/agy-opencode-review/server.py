@@ -23,7 +23,7 @@ if SCRIPT_DIR not in sys.path:
 import review_lib  # noqa: E402
 
 SERVER_NAME = "opencode-review"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.3.0"
 DEFAULT_PROTOCOL_VERSION = "2025-06-18"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18"})
 LOG_PATH = os.environ.get("AGY_REVIEW_MCP_LOG", "/tmp/opencode-review-mcp.log")
@@ -188,6 +188,8 @@ def _format_review_result(res: dict[str, Any]) -> str:
     ]
     if res.get("session_id"):
         meta_lines.append(f"Session ID (for follow-up re-review): {res['session_id']}")
+    if res.get("session_restarted"):
+        meta_lines.append("上轮会话在当前工作区的缓存目录已失效，本次已开启新会话，按当前快照独立审核。")
     omitted = res.get("omitted_files") or []
     if res.get("incomplete_coverage") or res.get("diff_truncated") or omitted:
         extra = f" (omitted files: {', '.join(omitted[:10])})" if omitted else ""
@@ -199,7 +201,7 @@ def _format_review_result(res: dict[str, Any]) -> str:
             f"Batch coverage ({'complete' if res.get('batch_complete') else 'in progress'}): {res.get('batch_covered', 0)}/{res['batch_total']} changed code files for snapshot."
         )
     if res.get("used_standalone"):
-        meta_lines.append("Note: Executed via opencode --standalone fallback.")
+        meta_lines.append("Runtime: opencode --standalone")
 
     return "\n".join(meta_lines) + "\n\n---\n\n" + str(res.get("review") or "")
 
@@ -243,11 +245,12 @@ def _execute_tool_call_worker(req_id: str | int, params: dict[str, Any]) -> None
 
     acquired_slot = False
     try:
-        # Poll semaphore with short timeout so cancelled queued tasks exit promptly
+        deadline = time.monotonic() + review_lib.review_timeout_sec()
+        # Time in the queue counts towards the same budget as the model call.
         while not acquired_slot:
             if _is_cancelled():
                 return
-            acquired_slot = _concurrency_sem.acquire(timeout=0.2)
+            acquired_slot = _concurrency_sem.acquire(timeout=min(0.2, review_lib.remaining_review_time(deadline)))
 
         if _is_cancelled():
             return
@@ -284,6 +287,7 @@ def _execute_tool_call_worker(req_id: str | int, params: dict[str, Any]) -> None
                 turn_id=_arg_opt_str(arguments, "turn_id"),
                 state_key=_arg_opt_str(arguments, "state_key"),
                 state_key_hex=_arg_opt_str(arguments, "state_key_hex"),
+                deadline=deadline,
             )
             result = {
                 "content": [{"type": "text", "text": _format_review_result(res)}],
